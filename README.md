@@ -1,32 +1,55 @@
 # RCapture
 
-Windows용 영역 캡처 및 이미지 편집기입니다. `RCapture.exe` 하나로 실행합니다.
+**English** · [한국어](README.ko.md)
 
-1. **새 캡처**를 누르거나 `Win+Shift+S`를 누른 뒤 원하는 영역을 드래그합니다. `Esc`로 취소합니다.
-2. 글자를 넣으려면 `T`를 누르고 이미지에서 위치를 클릭합니다. 아래 입력란에 쓰는 대로 이미지에 미리 보입니다. `Enter`로 확정하고 `Esc`로 취소합니다.
-3. 텍스트 도구를 쓰는 중에도 글자를 드래그하면 이동하고 더블클릭하면 수정할 수 있습니다. 도형은 양 끝의 점을 끌어 크기를 바꿉니다.
-4. `Ctrl+C`로 비트맵을 복사하면 **복사됨**이 잠시 표시됩니다. `Ctrl+S`는 PNG로 저장합니다. 복사와 저장 후에도 편집창에서는 계속 수정할 수 있습니다. PNG에는 요소가 한 장으로 합쳐집니다.
+RCapture is a lightweight Windows screenshot editor inspired by Skitch. Capture part of your screen, point out what matters with arrows, shapes, and text, then paste the result into a chat or save it as a PNG.
 
-RCapture가 실행 중일 때만 `Win+Shift+S`를 사용합니다. Windows에서 단축키 등록을 거부하면 실행 중에 해당 조합만 가로채고 종료할 때 해제합니다. 시스템 설정은 변경하지 않습니다. 기존 `Ctrl+Shift+1`도 사용할 수 있습니다.
+Built in Rust with native Windows APIs, RCapture runs from a single executable. Screenshots and edit history stay in memory while you work.
 
-| 단축키 | 동작 |
-|---|---|
-| Ctrl+N | 편집창에서 새 캡처 |
-| V / A / L | 선택 / 화살표 / 직선 |
-| R / O / T | 사각형 / 타원 / 텍스트 |
-| Delete | 선택한 요소 삭제 |
-| Ctrl+Z / Ctrl+Y | 실행 취소 / 다시 실행 |
+![RCapture editor showing a chart with a red arrow and a circle marking launch day](docs/editor.png)
 
-최소화하면 시스템 트레이에서 대기합니다. 트레이 아이콘을 클릭하면 캡처하고, 오른쪽 클릭하면 편집기 열기와 종료 메뉴가 표시됩니다. 창을 닫으면 종료합니다.
+## Capture and annotate
 
-## 빌드
+1. Run `RCapture.exe`. Press `Win+Shift+S` and drag to select an area. Press `Esc` or right-click to cancel.
+2. Pick a tool on the left and drag on the image. Use the bottom toolbar to change the color and stroke width. Drag a shape’s handles to resize it.
+3. Press `T` and click where you want text. Type in the field at the bottom to preview it on the image. Press `Enter` to finish or `Esc` to cancel. Drag the text to move it or double-click to edit it.
+4. Press `Ctrl+C` to copy the image as a bitmap, then paste it with `Ctrl+V` in another app. Press `Ctrl+S` to save a PNG.
 
-Windows에서 Rust stable과 MSVC C++ 빌드 도구, Windows SDK를 설치한 뒤 실행합니다.
+The clipboard and PNG contain a single, flattened image. You can keep editing individual annotations in RCapture until you replace the capture or exit.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Win+Shift+S` | Capture from any app (default) |
+| `Ctrl+N` | Start a new capture from the editor |
+| `V` / `A` / `L` | Select / Arrow / Line |
+| `R` / `O` / `T` | Rectangle / Oval / Text |
+| `Delete` | Delete the selected annotation |
+| `Ctrl+Z` | Undo |
+| `Ctrl+Y` or `Ctrl+Shift+Z` | Redo |
+| `Ctrl+C` / `Ctrl+S` | Copy bitmap / Save PNG |
+| `Ctrl+,` | Open settings |
+
+## Settings and system tray
+
+Open **Settings** in the top-right corner or right-click the tray icon and choose **Settings**. Click **Save** to apply changes to your Windows account.
+
+- **Capture shortcut** — While RCapture is running, the default `Win+Shift+S` opens RCapture instead of the Windows Snipping Tool. Choose another shortcut or exit RCapture to return it to Windows. Select **Use default** to restore the original shortcut. If a shortcut is unavailable, use `Ctrl+N` in the editor.
+- **Language** — Choose English (default) or 한국어.
+- **Start RCapture when I sign in** — Start in the tray at Windows sign-in. This is off by default. If you move the executable, turn this option off and enable it again from the new location.
+
+When you close the window with **X** or minimize it, RCapture stays in the system tray and keeps your edits. Click the tray icon to start a new capture. Right-click and choose **Open editor** to resume editing or **Exit** to quit.
+
+## Build from source
+
+On Windows, install Git, stable Rust with the MSVC toolchain, the Visual Studio C++ Build Tools, and the Windows SDK.
 
 ```powershell
-cargo test --locked
+git clone https://github.com/Ahsrada/rcapture.git
+cd rcapture
 cargo build --release --locked
 .\target\release\RCapture.exe
 ```
 
-화면 캡처에는 GDI, 주석에는 Direct2D와 DirectWrite, PNG 저장에는 WIC를 사용합니다. 원본과 편집 기록은 메모리에만 유지합니다.
+Run the tests with `cargo test --locked`. RCapture uses GDI for screen capture, Direct2D and DirectWrite for annotations, and Windows Imaging Component for PNG export.
