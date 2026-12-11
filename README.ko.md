@@ -2,11 +2,11 @@
 
 [English](README.md) · **한국어**
 
-RCapture는 Skitch에서 영감을 받아 만든 가벼운 Windows용 화면 캡처 편집기입니다. 원하는 영역을 캡처하고 화살표, 도형, 글자로 강조한 뒤 채팅창에 붙여넣거나 PNG로 저장할 수 있습니다.
+RCapture는 **속도·경량성·반응성**을 최우선으로 하는 Windows용 화면 캡처 편집기입니다. Skitch에서 영감을 받아 만들었습니다. 화면을 캡처하고 화살표, 도형, 글자를 더한 뒤 채팅창에 붙여넣거나 PNG로 저장할 수 있습니다.
 
 Rust와 Windows 기본 API로 만들었으며 실행 파일 하나로 동작합니다.
 
-**[Windows x64용 RCapture.exe 다운로드](https://github.com/Ahsrada/rcapture/releases/latest/download/RCapture.exe)** · [릴리스 노트](https://github.com/Ahsrada/rcapture/releases/latest)
+**[Windows x64용 RCapture.exe 다운로드](https://github.com/Ahsrada/rcapture/releases/latest/download/RCapture.exe)** · [릴리스 노트](https://github.com/Ahsrada/rcapture/releases/latest) · [개인정보 처리 안내](#개인정보-처리-안내) · [MIT 라이선스](LICENSE)
 
 ![RCapture 편집기에서 빨간 화살표와 원으로 차트의 출시일 수치를 강조한 모습](docs/editor-ko.png)
 
@@ -84,6 +84,18 @@ Rust와 Windows 기본 API로 만들었으며 실행 파일 하나로 동작합�
 
 작업 관리자처럼 높은 권한으로 실행되는 창이 활성화된 경우 `Win+Shift+S`로 Windows 캡처 도구가 열릴 수 있습니다. 이때는 **설정**에서 `Ctrl+Shift+1`처럼 사용 가능한 다른 단축키를 지정하거나 트레이에서 **새 캡처**를 선택하세요.
 
+RCapture를 제거하려면 **설정**에서 **Windows 로그인 시 RCapture 실행**을 끄고 **저장**을 누르세요. 앱을 종료한 뒤 `RCapture.exe`를 삭제하세요.
+
+## 개인정보 처리 안내
+
+RCapture는 오프라인에서 동작하며 캡처 이미지, 키 입력, 사용 통계를 서버로 전송하지 않습니다. 캡처를 시작하면 연결된 모든 모니터의 화면을 임시 이미지에 담습니다. 편집 가능한 캡처는 최대 세 개까지 메모리에 보관하며, 앱을 종료하면 캡처 기록이 지워집니다. `Ctrl+S`를 누르면 원하는 위치에 PNG 파일을 저장할 수 있습니다.
+
+캡처를 완료하면 이미지가 Windows 클립보드에 자동으로 복사됩니다. 편집한 이미지를 복사하려면 `Ctrl+C`를 누르세요. 앱을 종료해도 클립보드 내용은 남습니다. 클립보드 기록과 기기 간 동기화는 Windows의 **설정 → 시스템 → 클립보드**에서 관리합니다.
+
+RCapture는 전역 캡처 단축키를 Windows에 등록합니다. 기본 단축키인 `Win+Shift+S`를 등록할 수 없으면 키보드 훅으로 이 조합을 감지합니다. 훅은 현재 키 입력 상태만 유지합니다.
+
+캡처 단축키, 언어, 편집기와 트레이 설정은 `HKEY_CURRENT_USER\Software\RCapture`에 저장합니다. 로그인 시 실행을 켜면 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`의 `RCapture` 값에 실행 파일 경로를 저장합니다. 로그인 시 실행을 끄면 이 값이 삭제됩니다.
+
 ## 소스에서 빌드하기
 
 Windows에 Git, Rust 안정 버전(MSVC 툴체인), Visual Studio C++ 빌드 도구, Windows SDK를 설치한 뒤 실행합니다.
@@ -96,3 +108,7 @@ cargo build --release --locked
 ```
 
 테스트는 `cargo test --locked`로 실행합니다. 화면 캡처에는 GDI, 주석 표시에는 Direct2D와 DirectWrite, PNG 저장에는 Windows Imaging Component를 사용합니다.
+
+### 자동 빌드와 릴리즈
+
+풀 리퀘스트를 열거나 `main`에 푸시하면 [GitHub Actions](https://github.com/Ahsrada/rcapture/actions/workflows/windows.yml)에서 테스트를 실행하고 Windows x64 실행 파일을 빌드합니다. 수동 실행도 가능합니다. 릴리즈하려면 `Cargo.toml`과 `Cargo.lock`에 새 버전을 반영해 커밋하고, `v0.2.1`처럼 버전과 일치하는 새 태그를 푸시하세요. 이때만 검증한 실행 파일과 SHA-256 체크섬이 GitHub 릴리즈에 게시됩니다.

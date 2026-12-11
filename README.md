@@ -2,11 +2,11 @@
 
 **English** · [한국어](README.ko.md)
 
-RCapture is a lightweight Windows screenshot editor inspired by Skitch. Capture part of your screen, point out what matters with arrows, shapes, and text, then paste the result into a chat or save it as a PNG.
+RCapture is a Windows screenshot editor inspired by Skitch. Its top priorities are **speed, a small footprint, and responsiveness**. Capture your screen, add arrows, shapes, or text, then paste the result into a chat or save it as a PNG.
 
 Built in Rust with native Windows APIs, RCapture runs from a single executable.
 
-**[Download RCapture.exe for Windows x64](https://github.com/Ahsrada/rcapture/releases/latest/download/RCapture.exe)** · [Release notes](https://github.com/Ahsrada/rcapture/releases/latest)
+**[Download RCapture.exe for Windows x64](https://github.com/Ahsrada/rcapture/releases/latest/download/RCapture.exe)** · [Release notes](https://github.com/Ahsrada/rcapture/releases/latest) · [Privacy](#privacy) · [MIT License](LICENSE)
 
 ![RCapture editor showing a chart with a red arrow and a circle marking launch day](docs/editor.png)
 
@@ -82,6 +82,18 @@ With the tray icon on, closing or minimizing the window keeps RCapture running w
 
 If an elevated window such as Task Manager has focus, Windows may handle `Win+Shift+S` itself. Choose an available shortcut such as `Ctrl+Shift+1` in **Settings**, or use **New capture** from the tray.
 
+To remove RCapture, turn off **Start RCapture when I sign in** in **Settings** and click **Save**. Quit RCapture, then delete `RCapture.exe`.
+
+## Privacy
+
+RCapture runs offline. It sends no screenshots, keystrokes, or usage statistics to a server. Starting a capture takes a temporary snapshot of the desktop across all monitors. RCapture keeps up to three editable captures in memory and clears its capture history when you exit. Press `Ctrl+S` to save a PNG to a location you choose.
+
+RCapture automatically copies each completed capture to the Windows clipboard. Press `Ctrl+C` to copy the edited image. Quitting RCapture leaves the clipboard intact. Windows manages clipboard history and cross-device sync under **Settings → System → Clipboard**.
+
+RCapture registers your global capture shortcut with Windows. If Windows cannot register the default `Win+Shift+S`, RCapture tries a keyboard hook to detect that combination. The hook keeps only the current keypress state.
+
+RCapture stores your capture shortcut, language, and editor and tray preferences under `HKEY_CURRENT_USER\Software\RCapture`. If you enable startup at sign-in, RCapture stores the executable path in the `RCapture` value under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`. Turning off startup removes that value.
+
 ## Build from source
 
 On Windows, install Git, stable Rust with the MSVC toolchain, the Visual Studio C++ Build Tools, and the Windows SDK.
@@ -94,3 +106,7 @@ cargo build --release --locked
 ```
 
 Run the tests with `cargo test --locked`. RCapture uses GDI for screen capture, Direct2D and DirectWrite for annotations, and Windows Imaging Component for PNG export.
+
+### Automated builds and releases
+
+[GitHub Actions](https://github.com/Ahsrada/rcapture/actions/workflows/windows.yml) tests and builds the Windows x64 executable on pull requests, pushes to `main`, and manual runs. To publish a release, commit the new version in `Cargo.toml` and `Cargo.lock`, then push a matching tag such as `v0.2.1`. Only a new version tag publishes the verified executable and its SHA-256 checksum.
