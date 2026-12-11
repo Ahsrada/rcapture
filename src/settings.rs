@@ -16,16 +16,20 @@ use windows::{
     core::{Owned, PCWSTR, Result, w},
 };
 
-use crate::shortcut::Hotkey;
+use crate::{
+    editor::{TOOLS, Tool},
+    shortcut::Hotkey,
+};
 
 const PREFERENCES_KEY: PCWSTR = w!(r"Software\RCapture");
 const PREFERENCES_VALUE: PCWSTR = w!("Preferences");
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE: PCWSTR = w!("RCapture");
 const LEGACY_PREFERENCES_SIZE: usize = 9;
-const PREFERENCES_SIZE: usize = LEGACY_PREFERENCES_SIZE + 1;
+const PREFERENCES_SIZE: usize = 15;
 const HIDE_TRAY: u8 = 1;
 const SKIP_EDITOR: u8 = 2;
+const RGB_MAX: u32 = 0xffffff;
 const RUN_COMMAND_LIMIT: usize = 260;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,6 +55,8 @@ pub struct Settings {
     pub startup: bool,
     pub show_tray: bool,
     pub open_after_capture: bool,
+    pub default_tool: Tool,
+    pub custom_color: Option<u32>,
 }
 
 impl Default for Settings {
@@ -61,6 +67,8 @@ impl Default for Settings {
             startup: false,
             show_tray: true,
             open_after_capture: true,
+            default_tool: Tool::default(),
+            custom_color: None,
         }
     }
 }
@@ -89,13 +97,8 @@ impl Settings {
             )
         };
         let mut settings = match status {
-            ERROR_SUCCESS
-                if matches!(size as usize, LEGACY_PREFERENCES_SIZE | PREFERENCES_SIZE) =>
-            {
-                Self::decode_preferences(data)
-            }
-            ERROR_SUCCESS
-            | ERROR_FILE_NOT_FOUND
+            ERROR_SUCCESS => Self::decode_preferences(&data[..size as usize]),
+            ERROR_FILE_NOT_FOUND
             | ERROR_PATH_NOT_FOUND
             | ERROR_MORE_DATA
             | ERROR_UNSUPPORTED_TYPE => Self::default(),
@@ -121,6 +124,9 @@ impl Settings {
     }
 
     fn save_to(self, previous: Self, preferences_key: PCWSTR, run_key: PCWSTR) -> Result<()> {
+        if self.custom_color.is_some_and(|rgb| rgb > RGB_MAX) {
+            return Err(ERROR_INVALID_PARAMETER.into());
+        }
         let startup_changed = self.startup != previous.startup;
         let data = self.encode_preferences();
         if data == previous.encode_preferences() {
@@ -159,21 +165,39 @@ impl Settings {
         data[0] = u8::from(self.lang == Language::Korean);
         data[1..5].copy_from_slice(&self.hotkey.modifiers.to_le_bytes());
         data[5..9].copy_from_slice(&self.hotkey.key.to_le_bytes());
-        // Older preferences have only the tray bit, or no flags byte at all.
         if !self.show_tray {
             data[9] |= HIDE_TRAY;
         }
         if !self.open_after_capture {
             data[9] |= SKIP_EDITOR;
         }
+        // Shortcut bytes are persisted as tool IDs.
+        data[10] = TOOLS
+            .iter()
+            .find_map(|&(tool, key, ..)| (tool == self.default_tool).then_some(key))
+            .unwrap_or_default();
+        data[11..15].copy_from_slice(&self.custom_color.unwrap_or(u32::MAX).to_le_bytes());
         data
     }
 
-    fn decode_preferences(data: [u8; PREFERENCES_SIZE]) -> Self {
+    fn decode_preferences(data: &[u8]) -> Self {
+        if data.len() < LEGACY_PREFERENCES_SIZE {
+            return Self::default();
+        }
         let hotkey = Hotkey {
             modifiers: u32::from_le_bytes(data[1..5].try_into().unwrap()),
             key: u32::from_le_bytes(data[5..9].try_into().unwrap()),
         };
+        let flags = data.get(9).copied().unwrap_or_default();
+        let shortcut = data.get(10).copied().unwrap_or_default();
+        let default_tool = TOOLS
+            .iter()
+            .find_map(|&(tool, key, ..)| (key == shortcut).then_some(tool))
+            .unwrap_or_default();
+        let custom_color = data
+            .get(11..15)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+            .filter(|&rgb| rgb <= RGB_MAX);
         Self {
             lang: if data[0] == 1 {
                 Language::Korean
@@ -186,8 +210,10 @@ impl Settings {
                 Hotkey::default()
             },
             startup: false,
-            show_tray: data[9] & HIDE_TRAY == 0,
-            open_after_capture: data[9] & SKIP_EDITOR == 0,
+            show_tray: flags & HIDE_TRAY == 0,
+            open_after_capture: flags & SKIP_EDITOR == 0,
+            default_tool,
+            custom_color,
         }
     }
 }
@@ -302,11 +328,83 @@ mod tests {
                     ..existing
                 };
                 assert_eq!(
-                    Settings::decode_preferences(settings.encode_preferences()),
+                    Settings::decode_preferences(&settings.encode_preferences()),
                     settings
                 );
             }
         }
+    }
+
+    #[test]
+    fn editor_preferences_round_trip() {
+        for (default_tool, shortcut, ..) in TOOLS {
+            for custom_color in [None, Some(0), Some(0x123456), Some(RGB_MAX)] {
+                let settings = Settings {
+                    default_tool,
+                    custom_color,
+                    ..Settings::default()
+                };
+                let data = settings.encode_preferences();
+                assert_eq!(data[10], shortcut);
+                assert_eq!(Settings::decode_preferences(&data), settings);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_preferences_keep_existing_values() {
+        let data = [1, 2, 0, 0, 0, b'K', 0, 0, 0, HIDE_TRAY | SKIP_EDITOR];
+        let settings = Settings {
+            lang: Language::Korean,
+            hotkey: Hotkey {
+                modifiers: 2,
+                key: u32::from(b'K'),
+            },
+            ..Settings::default()
+        };
+        assert_eq!(Settings::decode_preferences(&data[..9]), settings);
+        assert_eq!(
+            Settings::decode_preferences(&data),
+            Settings {
+                show_tray: false,
+                open_after_capture: false,
+                ..settings
+            }
+        );
+    }
+
+    #[test]
+    fn incomplete_or_invalid_editor_preferences_fall_back_individually() {
+        let settings = Settings {
+            show_tray: false,
+            default_tool: Tool::Text,
+            custom_color: Some(0x123456),
+            ..Settings::default()
+        };
+        let mut data = settings.encode_preferences();
+        for size in 11..PREFERENCES_SIZE {
+            assert_eq!(
+                Settings::decode_preferences(&data[..size]),
+                Settings {
+                    custom_color: None,
+                    ..settings
+                }
+            );
+        }
+        data[10] = b'?';
+        let settings = Settings {
+            default_tool: Tool::default(),
+            ..settings
+        };
+        assert_eq!(Settings::decode_preferences(&data), settings);
+        data[11..15].copy_from_slice(&(RGB_MAX + 1).to_le_bytes());
+        assert_eq!(
+            Settings::decode_preferences(&data),
+            Settings {
+                custom_color: None,
+                ..settings
+            }
+        );
     }
 
     #[test]
@@ -381,6 +479,8 @@ mod tests {
         assert_eq!(Settings::load_from(preferences, run).unwrap(), hidden);
         let quiet = Settings {
             open_after_capture: false,
+            default_tool: Tool::Oval,
+            custom_color: Some(0x275da1),
             ..hidden
         };
         quiet.save_to(hidden, preferences, run).unwrap();

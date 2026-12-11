@@ -19,6 +19,9 @@ use windows::{
         Graphics::{Dwm::DwmFlush, Gdi::*},
         System::{Com::*, LibraryLoader::GetModuleHandleW, SystemInformation::OSVERSIONINFOW},
         UI::{
+            Controls::Dialogs::{
+                CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, CommDlgExtendedError,
+            },
             HiDpi::*,
             Input::{Ime::ImmGetVirtualKey, KeyboardAndMouse::*},
             Shell::*,
@@ -245,6 +248,33 @@ fn overlay_title(lang: Language) -> &'static str {
     lang.t("RCapture · Capture", "RCapture 화면 캡처")
 }
 
+fn choose_color(owner: HWND, initial: u32, lang: Language) -> Result<Option<u32>> {
+    // The native picker requires space for 16 COLORREFs even for a single swatch.
+    let mut colors = [COLORREF(0xffffff); 16];
+    colors[0] = ui::rgb(initial);
+    let mut picker = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner,
+        rgbResult: colors[0],
+        lpCustColors: colors.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN,
+        ..Default::default()
+    };
+    if unsafe { ChooseColorW(&mut picker) }.as_bool() {
+        Ok(Some(picker.rgbResult.0.swap_bytes() >> 8))
+    } else if unsafe { CommDlgExtendedError() }.0 == 0 {
+        Ok(None)
+    } else {
+        Err(Error::new(
+            E_FAIL,
+            lang.t(
+                "Could not open the color picker.",
+                "색상 선택 창을 열 수 없습니다.",
+            ),
+        ))
+    }
+}
+
 fn set_tip(tray: &mut NOTIFYICONDATAW, lang: Language, shortcut: Option<&str>) {
     let capture = lang.t("New capture", "새 캡처");
     let mut title = format!("RCapture  ·  {capture}");
@@ -421,7 +451,8 @@ impl App {
             CaptureEnd::Cancel => false,
             CaptureEnd::OpenEditor => true,
             CaptureEnd::Image(r) => {
-                self.editor.load(capture.into_image(r));
+                self.editor
+                    .load(capture.into_image(r), self.settings.default_tool);
                 self.settings.open_after_capture
             }
         };
@@ -591,6 +622,7 @@ impl App {
                         self.icon,
                         self.shortcut_label.as_deref(),
                         self.tray_active,
+                        self.settings.custom_color,
                     )
                 });
                 image_ok?;
@@ -736,6 +768,22 @@ impl App {
             match action {
                 Action::Capture => self.start_capture()?,
                 Action::Settings | Action::Help => self.open_dialog(action)?,
+                Action::CustomColor => {
+                    let initial = self
+                        .editor
+                        .custom_swatch(self.settings.custom_color)
+                        .unwrap_or(self.editor.color);
+                    if let Some(color) = choose_color(hwnd, initial, self.settings.lang)? {
+                        let next = Settings {
+                            custom_color: Some(color),
+                            ..self.settings
+                        };
+                        next.save(self.settings)?;
+                        self.settings = next;
+                        self.editor.act(Action::Color(color))?;
+                        refresh(hwnd);
+                    }
+                }
                 _ => self.editor.act(action)?,
             }
         }

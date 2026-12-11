@@ -179,40 +179,63 @@ fn ellipse_distance(p: Point, a: Point, b: Point) -> f32 {
     (rx * cos - x).hypot(ry * sin - y)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Arrow,
+    Line,
+    #[default]
+    Rect,
+    Oval,
+    Text,
+}
+
+struct Edit {
+    marks: Vec<Mark>,
+    created_with: Option<Tool>,
+}
+
 #[derive(Default)]
 pub struct Document {
     pub marks: Vec<Mark>,
     pub selected: Option<usize>,
-    undo: VecDeque<Vec<Mark>>,
-    redo: Vec<Vec<Mark>>,
+    undo: VecDeque<Edit>,
+    redo: Vec<Edit>,
     saved_marks: Vec<Mark>,
 }
 
 impl Document {
     pub fn record(&mut self) {
-        self.record_before(self.marks.clone());
+        self.record_before(self.marks.clone(), None);
     }
 
-    pub fn record_before(&mut self, marks: Vec<Mark>) {
+    pub fn record_before(&mut self, marks: Vec<Mark>, created_with: Option<Tool>) {
         if self.undo.len() == 64 {
             self.undo.pop_front();
         }
-        self.undo.push_back(marks);
+        self.undo.push_back(Edit {
+            marks,
+            created_with,
+        });
         self.redo.clear();
     }
 
-    pub fn undo(&mut self) {
-        if let Some(marks) = self.undo.pop_back() {
-            self.redo.push(mem::replace(&mut self.marks, marks));
-            self.selected = None;
-        }
+    pub fn undo(&mut self) -> Option<Tool> {
+        let mut edit = self.undo.pop_back()?;
+        mem::swap(&mut self.marks, &mut edit.marks);
+        self.selected = None;
+        let tool = edit.created_with;
+        self.redo.push(edit);
+        tool
     }
 
-    pub fn redo(&mut self) {
-        if let Some(marks) = self.redo.pop() {
-            self.undo.push_back(mem::replace(&mut self.marks, marks));
-            self.selected = None;
-        }
+    pub fn redo(&mut self) -> Option<Tool> {
+        let mut edit = self.redo.pop()?;
+        mem::swap(&mut self.marks, &mut edit.marks);
+        self.selected = None;
+        let tool = edit.created_with.map(|_| Tool::Select);
+        self.undo.push_back(edit);
+        tool
     }
 
     pub fn delete(&mut self) {

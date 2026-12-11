@@ -26,9 +26,13 @@ Window mode crops the desktop as it looked when capture started. Overlapping win
 
 Press `Shift+Enter` to capture all monitors immediately in one image. Press `Esc` or right-click to cancel and keep the current clipboard contents.
 
-1. Pick a tool on the left and drag on the image. Hold `Shift` for squares, circles, or lines and arrows at 45° intervals. Drag a handle to resize a shape. Choose the color and stroke width at the bottom. On first launch, RCapture selects the thinnest stroke width.
+1. Pick a tool on the left and drag on the image. Hold `Shift` for squares, circles, or lines and arrows at 45° intervals. Drag a handle to resize a shape.
 2. Press `T` and click where you want text. Type in the field at the bottom to preview it on the image. Press `Enter` to finish or `Esc` to cancel. Drag the text to move it or double-click to edit it.
 3. After editing, press `Ctrl+C` to copy the annotated bitmap, then paste it with `Ctrl+V` in another app.
+
+After you draw a shape or add text, RCapture switches to **Select** (`V`). Undoing that addition with `Ctrl+Z` restores the tool you used. Redoing it with `Ctrl+Y` switches back to **Select**.
+
+Choose a color and stroke width at the bottom. The thinnest stroke is selected by default. Click **+** beside the six colors to pick a custom color. RCapture remembers it across sessions. If an annotation is selected, the new color applies to it immediately.
 
 ## Capture history
 
@@ -75,6 +79,7 @@ Open **Settings** in the top-right corner or right-click the tray icon and choos
 
 - **Capture shortcut** — While RCapture is running, the default `Win+Shift+S` opens RCapture instead of the Windows Snipping Tool. Choose another shortcut or exit RCapture to return it to Windows. Select **Use default** to restore the original shortcut. If a shortcut is unavailable, use `Ctrl+N` in the editor.
 - **Language** — Choose English (default) or 한국어.
+- **Default tool** — Choose which tool is active on each new capture. The initial choice is **Box** (`E`). Switching back to an older capture restores its last tool.
 - **Open editor after capture** — On by default. Turn it off to keep the editor in its previous state. An open window stays in place, and a hidden or minimized window stays that way. If RCapture can't copy the image, the editor opens so you can press `Ctrl+C` to try again.
 - **Start RCapture when I sign in** — Off by default. Turn it on to start with the editor hidden at Windows sign-in. If there is no tray icon and the global capture shortcut is unavailable, RCapture opens the editor. In **Settings**, click **Save** to retry the current shortcut, or choose a different one and save it. If you move the executable, turn this option off and enable it again from the new location.
 - **Show icon in the system tray** — On by default. Right-click the icon for **New capture**, **Open editor**, **Settings**, and **Exit**.
@@ -103,7 +108,7 @@ RCapture automatically copies each completed capture to the Windows clipboard. P
 
 RCapture registers your global capture shortcut with Windows. If Windows cannot register the default `Win+Shift+S`, RCapture tries a keyboard hook to detect that combination. The hook keeps only the current keypress state.
 
-RCapture stores your capture shortcut, language, and editor and tray preferences under `HKEY_CURRENT_USER\Software\RCapture`. If you enable startup at sign-in, RCapture stores the executable path in the `RCapture` value under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`. Turning off startup removes that value.
+RCapture stores your capture shortcut, language, default tool, custom color, and editor and tray preferences under `HKEY_CURRENT_USER\Software\RCapture`. If you enable startup at sign-in, RCapture stores the executable path in the `RCapture` value under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`. Turning off startup removes that value.
 
 ## Build from source
 

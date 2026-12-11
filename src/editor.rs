@@ -15,15 +15,7 @@ use windows::{
     core::{HSTRING, Owned, Result, w},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Tool {
-    Select,
-    Arrow,
-    Line,
-    Rect,
-    Oval,
-    Text,
-}
+pub use crate::model::Tool;
 
 pub const TOOLS: [(Tool, u8, &str, &str); 6] = [
     (Tool::Select, b'V', "Select", "선택"),
@@ -51,6 +43,7 @@ pub enum Action {
     RemoveHistory(usize),
     Tool(Tool),
     Color(u32),
+    CustomColor,
     Width(u8),
     FinishText(bool),
 }
@@ -145,7 +138,7 @@ impl Editor {
             history: Vec::new(),
             active: 0,
             preview: Bitmap::default(),
-            tool: Tool::Arrow,
+            tool: Tool::default(),
             color: ui::COLORS[0],
             width: ui::WIDTHS[0],
             hover: None,
@@ -163,13 +156,13 @@ impl Editor {
         })
     }
 
-    pub fn load(&mut self, base: Bitmap) {
+    pub fn load(&mut self, base: Bitmap, default_tool: Tool) {
         // Always keep the work being edited, even if it is the oldest capture.
         self.history.truncate(1);
         self.store_current();
         self.active = 0;
         self.base = base;
-        self.tool = Tool::Arrow;
+        self.tool = default_tool;
         self.actual_size();
         self.reset_after_switch();
     }
@@ -339,6 +332,14 @@ impl Editor {
         Ok(&self.icons.push_mut((key, icon)).1)
     }
 
+    pub fn custom_swatch(&self, saved: Option<u32>) -> Option<u32> {
+        if ui::COLORS.contains(&self.color) {
+            saved
+        } else {
+            Some(self.color)
+        }
+    }
+
     pub fn image(&self) -> &Bitmap {
         if self.output.width == 0 {
             &self.base
@@ -434,7 +435,9 @@ impl Editor {
             return Ok(());
         }
         match action {
-            Action::Capture | Action::Settings | Action::Help => unreachable!(),
+            Action::Capture | Action::Settings | Action::Help | Action::CustomColor => {
+                unreachable!()
+            }
             Action::RestoreHistory(i) => {
                 if i == self.active {
                     return Ok(());
@@ -485,8 +488,8 @@ impl Editor {
                 return Ok(());
             }
             Action::FinishText(commit) => return self.finish_text(commit),
-            Action::Undo => self.doc.undo(),
-            Action::Redo => self.doc.redo(),
+            Action::Undo => self.tool = self.doc.undo().unwrap_or(self.tool),
+            Action::Redo => self.tool = self.doc.redo().unwrap_or(self.tool),
             Action::Delete => self.doc.delete(),
             Action::Tool(tool) => {
                 self.tool = tool;
@@ -658,12 +661,15 @@ impl Editor {
             && matches!(&draft.kind,Kind::Text(s) if !s.trim().is_empty())
             && index.is_none_or(|i| self.doc.marks[i] != draft)
         {
-            self.doc.record();
             if let Some(i) = index {
+                self.doc.record();
                 self.doc.marks[i] = draft;
             } else {
+                self.doc
+                    .record_before(self.doc.marks.clone(), Some(Tool::Text));
                 self.doc.marks.push(draft);
                 self.doc.selected = Some(self.doc.marks.len() - 1);
+                self.tool = Tool::Select;
             }
         }
         unsafe {
@@ -860,13 +866,15 @@ impl Editor {
             self.motion(p);
             if let Some(d) = self.drag.take().filter(|d| d.changed) {
                 let mut before = self.doc.marks.clone();
-                if matches!(d.mode, Motion::Draw) {
+                let created_with = matches!(d.mode, Motion::Draw).then_some(self.tool);
+                if created_with.is_some() {
                     before.pop();
+                    self.tool = Tool::Select;
                 } else if let Some(i) = self.doc.selected {
                     before[i] = d.original;
                 }
                 if before != self.doc.marks {
-                    self.doc.record_before(before);
+                    self.doc.record_before(before, created_with);
                 }
             }
             unsafe {
@@ -926,13 +934,66 @@ fn with_editor(check: impl FnOnce(&mut Editor) -> Result<()>) -> Result<()> {
 }
 
 #[test]
+fn drawing_once_selects_the_result_and_undo_restores_the_tool() -> Result<()> {
+    with_editor(|e| {
+        let capture = || Bitmap {
+            width: 480,
+            height: 240,
+            pixels: vec![255; 480 * 240 * 4],
+        };
+        e.load(capture(), Tool::default());
+        assert_eq!(e.tool, Tool::Rect);
+        let layout = e.layout();
+        let tools = [Tool::Arrow, Tool::Line, Tool::Rect, Tool::Oval, Tool::Text];
+        for (i, (&key, tool)) in b"QWERT".iter().zip(tools).enumerate() {
+            let action = e.shortcut(key.into(), false, false).unwrap();
+            e.act(action)?;
+            assert_eq!(e.tool, tool);
+            let x = 10. + 90. * i as f32;
+            e.down(layout.screen(Point { x, y: 40. }), false)?;
+            if tool == Tool::Text {
+                unsafe { SetWindowTextW(e.input, w!("한글"))? };
+                e.finish_text(true)?;
+            } else {
+                e.up(layout.screen(Point { x: x + 60., y: 90. }));
+            }
+            assert_eq!(e.doc.selected, Some(i));
+            assert_eq!(e.tool, Tool::Select);
+        }
+        e.act(Action::Color(0x275da1))?;
+        assert_eq!(e.doc.marks.last().unwrap().color, 0x275da1);
+        e.act(Action::Undo)?;
+        assert_eq!(e.tool, Tool::Select);
+        for tool in tools.into_iter().rev() {
+            let undo = e.shortcut(b'Z'.into(), true, false).unwrap();
+            e.act(undo)?;
+            assert_eq!(e.tool, tool);
+        }
+        assert!(e.doc.marks.is_empty());
+        for _ in tools {
+            e.act(Action::Redo)?;
+            assert_eq!(e.tool, Tool::Select);
+        }
+        e.load(capture(), Tool::Line);
+        assert_eq!(e.tool, Tool::Line);
+        e.act(Action::RestoreHistory(1))?;
+        e.act(Action::Undo)?;
+        assert_eq!(e.tool, Tool::Text);
+        Ok(())
+    })
+}
+
+#[test]
 fn bare_editor_releases_its_composited_bitmap() -> Result<()> {
     with_editor(|e| unsafe {
-        e.load(Bitmap {
-            width: 160,
-            height: 96,
-            pixels: vec![255; 160 * 96 * 4],
-        });
+        e.load(
+            Bitmap {
+                width: 160,
+                height: 96,
+                pixels: vec![255; 160 * 96 * 4],
+            },
+            Tool::default(),
+        );
         let anchor = Point { x: 20., y: 20. };
         e.begin_text(anchor, None)?;
         e.render()?;
@@ -969,11 +1030,14 @@ fn bare_editor_releases_its_composited_bitmap() -> Result<()> {
 #[test]
 fn reapplying_selected_style_skips_compositing_and_undo() -> Result<()> {
     with_editor(|e| unsafe {
-        e.load(Bitmap {
-            width: 160,
-            height: 96,
-            pixels: vec![255; 160 * 96 * 4],
-        });
+        e.load(
+            Bitmap {
+                width: 160,
+                height: 96,
+                pixels: vec![255; 160 * 96 * 4],
+            },
+            Tool::default(),
+        );
         e.begin_text(Point { x: 20., y: 20. }, None)?;
         SetWindowTextW(e.input, w!("Preview"))?;
         e.finish_text(true)?;
@@ -1005,7 +1069,7 @@ fn history_restores_editable_work_and_keeps_two_previous_captures() -> Result<()
             height: 96,
             pixels: [shade, shade, shade, 255].repeat(160 * 96),
         };
-        e.load(capture(255));
+        e.load(capture(255), Tool::default());
         e.render()?;
         assert!(e.history_preview(0).pixels == e.base.pixels);
         assert_eq!(e.width, 3);
@@ -1014,10 +1078,10 @@ fn history_restores_editable_work_and_keeps_two_previous_captures() -> Result<()
         e.up(l.screen(Point { x: 130., y: 75. }));
         assert_eq!(e.doc.marks[0].width, 3.);
         let original = e.base.pixels.as_ptr();
-        e.load(capture(100));
+        e.load(capture(100), Tool::default());
         let edited = e.history_preview(1).pixels.clone();
         assert!(edited != e.history[0].base.pixels);
-        e.load(capture(50));
+        e.load(capture(50), Tool::default());
         e.act(Action::RestoreHistory(2))?;
         assert_eq!(e.base.pixels.as_ptr(), original);
         assert_eq!(e.history[0].base.pixels[0], 50);
@@ -1031,7 +1095,7 @@ fn history_restores_editable_work_and_keeps_two_previous_captures() -> Result<()
         assert!(e.history_preview(2).pixels == e.base.pixels);
         e.act(Action::Redo)?;
         assert_eq!(e.doc.marks.len(), 1);
-        e.load(capture(20));
+        e.load(capture(20), Tool::default());
         assert_eq!(e.history.len(), 2);
         assert_eq!(e.history_preview(1).pixels[0], 50);
         assert!(e.history_preview(2).pixels == edited);
@@ -1047,11 +1111,14 @@ fn history_restores_editable_work_and_keeps_two_previous_captures() -> Result<()
 fn clicking_history_keeps_the_latest_capture_in_place_and_restores_its_view() -> Result<()> {
     with_editor(|e| {
         for shade in [30, 60, 90] {
-            e.load(Bitmap {
-                width: 160,
-                height: 96,
-                pixels: [shade, shade, shade, 255].repeat(160 * 96),
-            });
+            e.load(
+                Bitmap {
+                    width: 160,
+                    height: 96,
+                    pixels: [shade, shade, shade, 255].repeat(160 * 96),
+                },
+                Tool::default(),
+            );
         }
         e.act(Action::Tool(Tool::Rect))?;
         e.act(Action::ZoomIn)?;
@@ -1160,11 +1227,14 @@ fn space_pans_large_and_zoomed_images_and_shift_constrains_drawing() -> Result<(
         let start = POINT { x: 450, y: 290 };
         let end = POINT { x: 485, y: 301 };
         for (width, height) in [(1400, 900), (240, 120)] {
-            e.load(Bitmap {
-                width,
-                height,
-                pixels: vec![255; (width * height * 4) as usize],
-            });
+            e.load(
+                Bitmap {
+                    width,
+                    height,
+                    pixels: vec![255; (width * height * 4) as usize],
+                },
+                Tool::default(),
+            );
             if width == 240 {
                 e.act(Action::ZoomIn)?;
             }
@@ -1205,11 +1275,14 @@ fn space_pans_large_and_zoomed_images_and_shift_constrains_drawing() -> Result<(
 #[test]
 fn zoom_and_pan_only_change_the_view() -> Result<()> {
     with_editor(|e| {
-        e.load(Bitmap {
-            width: 1200,
-            height: 800,
-            pixels: [255; 4].repeat(1200 * 800),
-        });
+        e.load(
+            Bitmap {
+                width: 1200,
+                height: 800,
+                pixels: [255; 4].repeat(1200 * 800),
+            },
+            Tool::default(),
+        );
         let initial = e.layout();
         assert_eq!((initial.image.width(), initial.image.height()), (1200, 800));
         let cursor = POINT { x: 380, y: 225 };
@@ -1255,11 +1328,14 @@ fn zoom_and_pan_only_change_the_view() -> Result<()> {
         assert_eq!(e.image().pixels, edited);
         e.act(Action::Undo)?;
         assert!(e.doc.marks.is_empty());
-        e.load(Bitmap {
-            width: 1000,
-            height: 700,
-            ..Default::default()
-        });
+        e.load(
+            Bitmap {
+                width: 1000,
+                height: 700,
+                ..Default::default()
+            },
+            Tool::default(),
+        );
         assert_eq!(e.layout().image.width(), 1000);
         Ok(())
     })
@@ -1268,11 +1344,14 @@ fn zoom_and_pan_only_change_the_view() -> Result<()> {
 #[test]
 fn text_preview_drag_edit_and_cancel() -> Result<()> {
     with_editor(|e| unsafe {
-        e.load(Bitmap {
-            width: 320,
-            height: 180,
-            pixels: [255; 4].repeat(320 * 180),
-        });
+        e.load(
+            Bitmap {
+                width: 320,
+                height: 180,
+                pixels: [255; 4].repeat(320 * 180),
+            },
+            Tool::default(),
+        );
         let layout = e.layout();
         let at = |x, y| layout.screen(Point { x, y });
         e.act(Action::Tool(Tool::Text))?;

@@ -243,17 +243,22 @@ impl Layout {
         ] {
             button(action, rect(s(x), h - s(45), s(width), s(34)));
         }
-        let start = ((w + s(76)) / 2 - s(177)).max(s(218));
-        for (i, color) in COLORS.iter().enumerate() {
+        let start = ((w + s(76)) / 2 - s(194)).max(s(218));
+        for (i, action) in COLORS
+            .into_iter()
+            .map(Action::Color)
+            .chain([Action::CustomColor])
+            .enumerate()
+        {
             button(
-                Action::Color(*color),
+                action,
                 rect(start + s(i as i32 * 34), h - s(46), s(32), s(36)),
             );
         }
         for (i, width) in WIDTHS.into_iter().enumerate() {
             button(
                 Action::Width(width),
-                rect(start + s(228 + i as i32 * 43), h - s(45), s(40), s(34)),
+                rect(start + s(262 + i as i32 * 43), h - s(45), s(40), s(34)),
             );
         }
     }
@@ -269,7 +274,7 @@ impl Layout {
     }
 }
 
-fn rgb(n: u32) -> COLORREF {
+pub fn rgb(n: u32) -> COLORREF {
     COLORREF(n.swap_bytes() >> 8)
 }
 
@@ -476,6 +481,44 @@ fn image(dc: HDC, r: RECT, b: &Bitmap, clip: RECT) {
             DIB_RGB_COLORS,
             SRCCOPY,
         );
+    }
+}
+
+#[test]
+fn custom_swatch_fits_between_presets_and_stroke_widths() {
+    for dpi in [1.0, 1.25, 1.5, 2.0] {
+        for width in [680, 864, 1000] {
+            let l = Layout {
+                client: rect(0, 0, (width as f32 * dpi) as i32, (540. * dpi) as i32),
+                image: rect(0, 0, 100, 100),
+                canvas: RECT::default(),
+                scale: 1.,
+                dpi,
+                history_len: 1,
+                active: 0,
+            };
+            let mut last = 0;
+            let mut count = 0;
+            l.buttons(false, |action, r| {
+                if matches!(
+                    action,
+                    Action::ZoomIn | Action::Color(_) | Action::CustomColor | Action::Width(_)
+                ) {
+                    assert!(r.left >= last && r.right <= l.client.right);
+                    last = r.right;
+                    if action == Action::CustomColor {
+                        count += 1;
+                        let p = POINT {
+                            x: (r.left + r.right) / 2,
+                            y: (r.top + r.bottom) / 2,
+                        };
+                        assert!(l.action(p, false) == Some(Action::CustomColor));
+                        assert!(l.action(p, true) != Some(Action::CustomColor));
+                    }
+                }
+            });
+            assert_eq!(count, 1);
+        }
     }
 }
 
@@ -939,7 +982,15 @@ fn welcome(dc: HDC, l: &Layout, hotkey: Option<&str>, tray: bool, lang: Language
     );
 }
 
-pub fn editor(dc: HDC, l: &Layout, e: &mut Editor, icon: HICON, hotkey: Option<&str>, tray: bool) {
+pub fn editor(
+    dc: HDC,
+    l: &Layout,
+    e: &mut Editor,
+    icon: HICON,
+    hotkey: Option<&str>,
+    tray: bool,
+    custom_color: Option<u32>,
+) {
     let s = |v| l.px(v);
     let (w, h) = (l.client.width(), l.client.height());
     let ready = e.base.width != 0;
@@ -1015,7 +1066,7 @@ pub fn editor(dc: HDC, l: &Layout, e: &mut Editor, icon: HICON, hotkey: Option<&
             rounded(dc, field, s(8), 0x6090e5);
             rounded(dc, field.inset(s(1)), s(7), WHITE);
         } else {
-            if w >= s(940) {
+            if w >= s(996) {
                 label(
                     dc,
                     rect(s(216), h - s(56), s(112), s(56)),
@@ -1051,6 +1102,7 @@ pub fn editor(dc: HDC, l: &Layout, e: &mut Editor, icon: HICON, hotkey: Option<&
                     }
                     Action::Width(_) => lang.t("Line width / text size", "굵기 / 글자 크기"),
                     Action::Color(_) => lang.t("Change color", "색상 변경"),
+                    Action::CustomColor => lang.t("Custom color", "사용자 지정 색상"),
                     Action::FinishText(_) => "",
                 }
             } else if e
@@ -1076,7 +1128,7 @@ pub fn editor(dc: HDC, l: &Layout, e: &mut Editor, icon: HICON, hotkey: Option<&
                     _ => lang.t("Drag to draw", "드래그해서 그리기"),
                 }
             };
-            if w >= s(824) {
+            if w >= s(864) {
                 label(
                     dc,
                     rect(w - s(193), h - s(56), s(185), s(56)),
@@ -1200,23 +1252,41 @@ pub fn editor(dc: HDC, l: &Layout, e: &mut Editor, icon: HICON, hotkey: Option<&
                     );
                 }
             }
-            Action::Color(color) => {
+            Action::Color(_) | Action::CustomColor => {
+                let custom = a == Action::CustomColor;
+                let (color, selected) = match a {
+                    Action::Color(value) => (value, value == e.color),
+                    _ => (
+                        e.custom_swatch(custom_color).unwrap_or(WHITE),
+                        !COLORS.contains(&e.color),
+                    ),
+                };
                 let d = if hovered { s(12) } else { s(10) };
-                if color == e.color {
+                let dot = |radius, fill| {
                     rounded(
                         dc,
-                        rect(x - s(14), y - s(14), 2 * s(14), 2 * s(14)),
-                        s(14),
-                        color,
-                    );
-                    rounded(
-                        dc,
-                        rect(x - s(12), y - s(12), 2 * s(12), 2 * s(12)),
-                        s(12),
-                        WHITE,
-                    );
+                        rect(x - radius, y - radius, 2 * radius, 2 * radius),
+                        radius,
+                        fill,
+                    )
+                };
+                let light = 299 * (color >> 16) + 587 * ((color >> 8) & 255) + 114 * (color & 255)
+                    > 150_000;
+                if selected {
+                    dot(s(14), if custom && light { INK } else { color });
+                    dot(s(12), WHITE);
                 }
-                rounded(dc, rect(x - d, y - d, 2 * d, 2 * d), d, color);
+                if custom && light {
+                    dot(d + 1, if hovered { INK } else { 0xaab7c9 });
+                }
+                dot(d, color);
+                if custom {
+                    let ink = if light { INK } else { WHITE };
+                    let t = s(1);
+                    let len = s(5);
+                    fill(dc, rect(x - len, y - t, 2 * len + 1, 2 * t + 1), ink);
+                    fill(dc, rect(x - t, y - len, 2 * t + 1, 2 * len + 1), ink);
+                }
             }
             Action::Width(width) => {
                 if width == e.width || hovered {

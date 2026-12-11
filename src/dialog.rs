@@ -15,7 +15,7 @@ use windows::{
 
 use crate::{
     App,
-    editor::{Action, TOOLS},
+    editor::{Action, TOOLS, Tool},
     error_box,
     settings::{Language, Settings},
     shortcut::{self, Hotkey},
@@ -40,6 +40,8 @@ const OPEN_AFTER_CAPTURE: i32 = 18;
 const EXIT: i32 = 19;
 const FIRST_MOD: i32 = 20;
 const BACKGROUND_HINT: i32 = 24;
+const DEFAULT_TOOL: i32 = 25;
+const DEFAULT_TOOL_LABEL: i32 = 26;
 
 // An empty Win32 dialog template has three zero words for menu, class and title.
 #[repr(C, align(4))]
@@ -116,7 +118,9 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             2 => EndDialog(hwnd, IDCANCEL.0 as isize),
             EXIT if !state.help => EndDialog(hwnd, EXIT as isize),
             RESET => set_hotkey(hwnd, Hotkey::default()),
-            LANGUAGE if notification == CBN_SELCHANGE => translate(hwnd, language(hwnd)),
+            LANGUAGE if notification == CBN_SELCHANGE => {
+                translate(hwnd, language(hwnd), default_tool(hwnd))
+            }
             KEY if notification == CBN_SELCHANGE => update_preview(hwnd),
             _ if (FIRST_MOD..FIRST_MOD + 4).contains(&id) => update_preview(hwnd),
             _ => return 0,
@@ -138,7 +142,7 @@ impl Dialog<'_> {
             let mut client = RECT::default();
             GetWindowRect(hwnd, &mut outer)?;
             GetClientRect(hwnd, &mut client)?;
-            let (w, h) = if self.help { (650, 442) } else { (468, 385) };
+            let (w, h) = if self.help { (650, 442) } else { (468, 419) };
             let width = px(w) + outer.right - outer.left - client.right;
             let height = px(h) + outer.bottom - outer.top - client.bottom;
             SetWindowPos(
@@ -367,10 +371,26 @@ impl Dialog<'_> {
                 LANGUAGE,
                 usize::from(current.lang == Language::Korean),
             );
+            control(
+                DEFAULT_TOOL_LABEL,
+                w!("STATIC"),
+                "",
+                label,
+                [24, 179, 196, 26],
+                true,
+            )?;
+            control(
+                DEFAULT_TOOL,
+                w!("COMBOBOX"),
+                "",
+                combo,
+                [236, 174, 208, 160],
+                false,
+            )?;
             for (id, y, enabled) in [
-                (OPEN_AFTER_CAPTURE, 178, current.open_after_capture),
-                (STARTUP, 206, current.startup),
-                (SHOW_TRAY, 234, current.show_tray),
+                (OPEN_AFTER_CAPTURE, 212, current.open_after_capture),
+                (STARTUP, 240, current.startup),
+                (SHOW_TRAY, 268, current.show_tray),
             ] {
                 control(id, w!("BUTTON"), "", checkbox, [24, y, 420, 26], false)?;
                 set_checked(hwnd, id, enabled)?;
@@ -380,7 +400,7 @@ impl Dialog<'_> {
                 w!("STATIC"),
                 "",
                 label,
-                [24, 262, 420, 65],
+                [24, 296, 420, 65],
                 false,
             )?;
             control(
@@ -388,7 +408,7 @@ impl Dialog<'_> {
                 w!("BUTTON"),
                 "",
                 WS_TABSTOP,
-                [24, 329, 128, 35],
+                [24, 363, 128, 35],
                 false,
             )?;
             control(
@@ -396,7 +416,7 @@ impl Dialog<'_> {
                 w!("BUTTON"),
                 "",
                 WS_TABSTOP,
-                [234, 329, 100, 35],
+                [234, 363, 100, 35],
                 false,
             )?;
             control(
@@ -404,12 +424,12 @@ impl Dialog<'_> {
                 w!("BUTTON"),
                 "",
                 WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                [344, 329, 100, 35],
+                [344, 363, 100, 35],
                 false,
             )?;
             SendMessageW(hwnd, DM_SETDEFID, Some(WPARAM(IDOK.0 as usize)), None);
             set_hotkey(hwnd, current.hotkey)?;
-            translate(hwnd, current.lang)
+            translate(hwnd, current.lang, current.default_tool)
         }
     }
 
@@ -435,13 +455,15 @@ impl Dialog<'_> {
             startup: checked(hwnd, STARTUP),
             show_tray: checked(hwnd, SHOW_TRAY),
             open_after_capture: checked(hwnd, OPEN_AFTER_CAPTURE),
+            default_tool: default_tool(hwnd),
+            ..self.app.borrow().settings
         };
         self.app.borrow_mut().apply_settings(next)?;
         unsafe { EndDialog(hwnd, IDOK.0 as isize) }
     }
 }
 
-fn translate(hwnd: HWND, lang: Language) -> Result<()> {
+fn translate(hwnd: HWND, lang: Language, tool: Tool) -> Result<()> {
     unsafe {
         SetWindowTextW(
             hwnd,
@@ -451,6 +473,7 @@ fn translate(hwnd: HWND, lang: Language) -> Result<()> {
             (SHORTCUT_LABEL, "Capture shortcut", "캡처 단축키"),
             (RESET, "Use default", "기본값 복원"),
             (LANGUAGE_LABEL, "Language", "언어"),
+            (DEFAULT_TOOL_LABEL, "Default tool", "기본 도구"),
             (
                 OPEN_AFTER_CAPTURE,
                 "Open editor after capture",
@@ -477,8 +500,16 @@ fn translate(hwnd: HWND, lang: Language) -> Result<()> {
         ] {
             SetDlgItemTextW(hwnd, id, &HSTRING::from(lang.t(en, ko)))?;
         }
-        update_preview(hwnd)
+        SendDlgItemMessageW(hwnd, DEFAULT_TOOL, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
     }
+    for (_, key, en, ko) in TOOLS {
+        let choice = format!("{} ({})", lang.t(en, ko), char::from(key));
+        add_choice(hwnd, DEFAULT_TOOL, &choice)?;
+    }
+    if let Some(index) = TOOLS.iter().position(|&(item, ..)| item == tool) {
+        select(hwnd, DEFAULT_TOOL, index);
+    }
+    update_preview(hwnd)
 }
 
 fn add_choice(hwnd: HWND, id: i32, name: &str) -> Result<()> {
@@ -518,6 +549,12 @@ fn language(hwnd: HWND) -> Language {
     } else {
         Language::English
     }
+}
+fn default_tool(hwnd: HWND) -> Tool {
+    TOOLS
+        .get(selected(hwnd, DEFAULT_TOOL))
+        .map(|entry| entry.0)
+        .unwrap_or_default()
 }
 fn hotkey(hwnd: HWND) -> Hotkey {
     let mut modifiers = 0;

@@ -279,7 +279,7 @@ impl Renderer {
                     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                     sink.Close()?;
 
-                    target.DrawGeometry(&path, white, BORDER * 2.0, stroke);
+                    target.DrawGeometry(&path, edge, BORDER * 2.0, stroke);
                     target.FillGeometry(&path, ink, None::<&ID2D1Brush>);
                 }
                 Kind::Text(text) => {
