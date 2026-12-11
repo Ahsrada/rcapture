@@ -170,6 +170,8 @@ fn run() -> Result<()> {
         };
         set_tip(&mut tray, settings.lang, shortcut_label.as_deref());
         let tray_active = settings.show_tray && Shell_NotifyIconW(NIM_ADD, &tray).as_bool();
+        let show_editor =
+            !start_hidden || !tray_active && (settings.show_tray || shortcut.is_none());
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         APP.set(Some(App {
             window,
@@ -184,7 +186,7 @@ fn run() -> Result<()> {
             capture: None,
             editor,
         }));
-        if !start_hidden || (settings.show_tray && !tray_active) {
+        if show_editor {
             let _ = ShowWindow(window, SW_SHOW);
         }
         let mut msg = MSG::default();
@@ -430,6 +432,9 @@ impl App {
             let _ = ShowWindow(self.overlay, SW_HIDE);
         }
         if matches!(end, CaptureEnd::Image(_)) && self.editor.act(Action::Copy).is_err() {
+            if !open_editor {
+                self.show();
+            }
             self.editor.notify(self.settings.lang.t(
                 "Copy failed. Press Ctrl+C to retry.",
                 "복사 실패 · Ctrl+C로 다시 시도하세요",
@@ -511,24 +516,35 @@ impl App {
             };
             let shift = || unsafe { GetKeyState(VK_SHIFT.0.into()) < 0 };
             let key = VIRTUAL_KEY(wp.0 as u16);
+            let region = c.region;
+            let hover = c.hover;
+            let redraw = |c: &Capture, toolbar_changed| {
+                if let Some(area) = ui::overlay_damage(c, region, toolbar_changed) {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), Some(&area), false);
+                    }
+                }
+            };
             match msg {
-                WM_PAINT => ui::paint(hwnd, |dc, _| ui::overlay(dc, c, self.settings.lang)),
+                WM_PAINT => ui::paint(hwnd, |dc, clip| {
+                    ui::overlay(dc, c, self.settings.lang, clip)
+                }),
                 WM_SETCURSOR => ui::cursor(c.pointer_icon()),
                 WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                     if c.down(p, shift()) {
                         unsafe {
                             SetCapture(hwnd);
                         }
+                        redraw(c, true);
                     } else if c.hover == Some(Button::OpenEditor) {
                         self.finish_capture(CaptureEnd::OpenEditor);
-                        return Ok(true);
-                    }
-                    refresh(hwnd);
-                }
-                WM_MOUSEMOVE => {
-                    if c.update(p, shift()) {
+                    } else {
                         refresh(hwnd);
                     }
+                }
+                WM_MOUSEMOVE => {
+                    c.update(p, shift());
+                    redraw(c, hover != c.hover);
                     ui::cursor(c.pointer_icon());
                 }
                 WM_LBUTTONUP if c.origin.is_some() => {
@@ -545,9 +561,8 @@ impl App {
                 }
                 WM_KEYDOWN if key == VK_ESCAPE => self.finish_capture(CaptureEnd::Cancel),
                 WM_KEYDOWN | WM_KEYUP if key == VK_SHIFT => {
-                    if c.update(c.cursor, msg == WM_KEYDOWN) {
-                        refresh(hwnd);
-                    }
+                    c.update(c.cursor, msg == WM_KEYDOWN);
+                    redraw(c, hover != c.hover);
                 }
                 WM_KEYDOWN => {
                     if let Some(mode) = Mode::key(key) {

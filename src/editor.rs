@@ -340,15 +340,19 @@ impl Editor {
     }
 
     pub fn image(&self) -> &Bitmap {
-        if (self.doc.marks.is_empty() && !self.editing_text()) || self.output.width == 0 {
+        if self.output.width == 0 {
             &self.base
         } else {
             &self.output
         }
     }
 
+    fn needs_composite(&self) -> bool {
+        !self.doc.marks.is_empty() || self.editing_text() && self.empty_text_anchor().is_none()
+    }
+
     pub fn render(&mut self) -> Result<()> {
-        if self.dirty {
+        if self.dirty && self.needs_composite() {
             if let Some(edit) = &self.text {
                 let marks = self
                     .doc
@@ -364,7 +368,7 @@ impl Editor {
                     })
                     .chain(edit.index.is_none().then_some(&edit.draft));
                 self.renderer.draw(&self.base, marks, &mut self.output)?;
-            } else if !self.doc.marks.is_empty() {
+            } else {
                 self.renderer
                     .draw(&self.base, &self.doc.marks, &mut self.output)?;
             }
@@ -377,6 +381,9 @@ impl Editor {
     }
 
     fn changed(&mut self) {
+        if !self.needs_composite() {
+            self.output = Bitmap::default();
+        }
         self.dirty = true;
         self.notice = "";
         refresh(self.hwnd);
@@ -488,31 +495,35 @@ impl Editor {
                 return Ok(());
             }
             Action::Color(_) | Action::Width(_) => {
+                let previous_style = (self.color, self.width);
                 if let Action::Color(color) = action {
                     self.color = color;
                 }
                 if let Action::Width(width) = action {
                     self.width = width;
                 }
-                if let Some(i) = self.doc.selected {
-                    let mut m = self.doc.marks[i].clone();
-                    m.color = self.color;
-                    m.width = self.width as f32;
-                    if let Kind::Text(text) = &m.kind {
-                        let (w, h) = self.renderer.text_size(text, m.width)?;
-                        m.b = Point {
-                            x: m.a.x + w,
-                            y: m.a.y + h,
-                        };
+                let width = f32::from(self.width);
+                let Some(i) = self.doc.selected.filter(|&i| {
+                    let mark = &self.doc.marks[i];
+                    mark.color != self.color || mark.width != width
+                }) else {
+                    if previous_style != (self.color, self.width) {
+                        refresh(self.hwnd);
                     }
-                    if self.doc.marks[i] != m {
-                        self.doc.record();
-                        self.doc.marks[i] = m;
-                    }
-                } else {
-                    refresh(self.hwnd);
                     return Ok(());
+                };
+                let mut mark = self.doc.marks[i].clone();
+                mark.color = self.color;
+                mark.width = width;
+                if let Kind::Text(text) = &mark.kind {
+                    let (w, h) = self.renderer.text_size(text, width)?;
+                    mark.b = Point {
+                        x: mark.a.x + w,
+                        y: mark.a.y + h,
+                    };
                 }
+                self.doc.record();
+                self.doc.marks[i] = mark;
             }
         }
         self.changed();
@@ -912,6 +923,78 @@ fn with_editor(check: impl FnOnce(&mut Editor) -> Result<()>) -> Result<()> {
         CoUninitialize();
         result
     }
+}
+
+#[test]
+fn bare_editor_releases_its_composited_bitmap() -> Result<()> {
+    with_editor(|e| unsafe {
+        e.load(Bitmap {
+            width: 160,
+            height: 96,
+            pixels: vec![255; 160 * 96 * 4],
+        });
+        let anchor = Point { x: 20., y: 20. };
+        e.begin_text(anchor, None)?;
+        e.render()?;
+        assert_eq!(e.empty_text_anchor(), Some(anchor));
+        assert_eq!(e.output.pixels.capacity(), 0);
+        SetWindowTextW(e.input, w!("Preview"))?;
+        e.preview_text()?;
+        e.render()?;
+        let composited = e.image().pixels.clone();
+        assert_ne!(composited, e.base.pixels);
+        e.finish_text(false)?;
+        assert_eq!(e.output.pixels.capacity(), 0);
+        e.render()?;
+        assert_eq!(e.history_preview(0).pixels, e.base.pixels);
+
+        e.begin_text(anchor, None)?;
+        SetWindowTextW(e.input, w!("Preview"))?;
+        e.finish_text(true)?;
+        e.render()?;
+        assert_eq!(e.image().pixels, composited);
+        e.act(Action::Delete)?;
+        assert_eq!(e.output.pixels.capacity(), 0);
+        e.act(Action::Undo)?;
+        e.render()?;
+        assert_eq!(e.image().pixels, composited);
+        e.act(Action::Undo)?;
+        assert_eq!(e.output.pixels.capacity(), 0);
+        e.render()?;
+        assert_eq!(e.history_preview(0).pixels, e.base.pixels);
+        Ok(())
+    })
+}
+
+#[test]
+fn reapplying_selected_style_skips_compositing_and_undo() -> Result<()> {
+    with_editor(|e| unsafe {
+        e.load(Bitmap {
+            width: 160,
+            height: 96,
+            pixels: vec![255; 160 * 96 * 4],
+        });
+        e.begin_text(Point { x: 20., y: 20. }, None)?;
+        SetWindowTextW(e.input, w!("Preview"))?;
+        e.finish_text(true)?;
+        e.render()?;
+        let original = e.doc.marks[0].clone();
+        e.act(Action::Color(e.color))?;
+        e.act(Action::Width(e.width))?;
+        assert!(!e.dirty);
+
+        e.color = ui::COLORS[1];
+        e.width = ui::WIDTHS[1];
+        e.act(Action::Width(e.width))?;
+        assert_eq!(e.doc.marks[0].color, e.color);
+        assert_eq!(e.doc.marks[0].width, f32::from(e.width));
+        assert!(e.dirty);
+        e.act(Action::Undo)?;
+        assert!(e.doc.marks[0] == original);
+        e.act(Action::Undo)?;
+        assert!(e.doc.marks.is_empty());
+        Ok(())
+    })
 }
 
 #[test]

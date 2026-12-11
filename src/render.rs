@@ -157,35 +157,30 @@ impl Renderer {
             return Err(E_INVALIDARG.into());
         }
 
-        let mut marks = marks.into_iter().peekable();
-        if marks.peek().is_none() {
+        unsafe {
+            let bitmap = self.wic.CreateBitmapFromMemory(
+                base.width,
+                base.height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                stride,
+                &base.pixels,
+            )?;
+            let target = self.target(&bitmap)?;
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let ink = target.CreateSolidColorBrush(&color(0), None)?;
+            let white = target.CreateSolidColorBrush(&color(0xffffff), None)?;
+            let dark = target.CreateSolidColorBrush(&color(0x20212b), None)?;
+
+            target.BeginDraw();
+            let paint = marks
+                .into_iter()
+                .try_for_each(|mark| self.draw_mark(&target, mark, &ink, &white, &dark));
+            let done = target.EndDraw(None, None);
+            paint?;
+            done?;
+
             out.pixels.resize(len, 0);
-            out.pixels.copy_from_slice(&base.pixels);
-        } else {
-            unsafe {
-                let bitmap = self.wic.CreateBitmapFromMemory(
-                    base.width,
-                    base.height,
-                    &GUID_WICPixelFormat32bppPBGRA,
-                    stride,
-                    &base.pixels,
-                )?;
-                let target = self.target(&bitmap)?;
-                target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                let ink = target.CreateSolidColorBrush(&color(0), None)?;
-                let white = target.CreateSolidColorBrush(&color(0xffffff), None)?;
-                let dark = target.CreateSolidColorBrush(&color(0x20212b), None)?;
-
-                target.BeginDraw();
-                let paint =
-                    marks.try_for_each(|mark| self.draw_mark(&target, mark, &ink, &white, &dark));
-                let done = target.EndDraw(None, None);
-                paint?;
-                done?;
-
-                out.pixels.resize(len, 0);
-                bitmap.CopyPixels(null(), stride, &mut out.pixels)?;
-            }
+            bitmap.CopyPixels(null(), stride, &mut out.pixels)?;
         }
 
         out.width = base.width;

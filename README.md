@@ -24,7 +24,7 @@ Run `RCapture.exe` and press `Win+Shift+S`, or click **New capture** in the edit
 
 Window mode crops the desktop as it looked when capture started. Overlapping windows stay visible in the image. Custom title bars can be part of the client area.
 
-Press `Shift+Enter` to capture all monitors immediately in one image. RCapture copies the image to the clipboard as soon as you capture it. Press `Esc` or right-click to cancel and keep the current clipboard contents.
+Press `Shift+Enter` to capture all monitors immediately in one image. Press `Esc` or right-click to cancel and keep the current clipboard contents.
 
 1. Pick a tool on the left and drag on the image. Hold `Shift` for squares, circles, or lines and arrows at 45° intervals. Drag a handle to resize a shape. Choose the color and stroke width at the bottom. On first launch, RCapture selects the thinnest stroke width.
 2. Press `T` and click where you want text. Type in the field at the bottom to preview it on the image. Press `Enter` to finish or `Esc` to cancel. Drag the text to move it or double-click to edit it.
@@ -75,8 +75,8 @@ Open **Settings** in the top-right corner or right-click the tray icon and choos
 
 - **Capture shortcut** — While RCapture is running, the default `Win+Shift+S` opens RCapture instead of the Windows Snipping Tool. Choose another shortcut or exit RCapture to return it to Windows. Select **Use default** to restore the original shortcut. If a shortcut is unavailable, use `Ctrl+N` in the editor.
 - **Language** — Choose English (default) or 한국어.
-- **Open editor after capture** — On by default. Turn it off to copy each capture and restore the editor to its previous state. A visible editor stays open without being brought to the foreground. A hidden or minimized editor returns to the same state.
-- **Start RCapture when I sign in** — Off by default. Turn it on to start with the editor hidden at Windows sign-in, even if the tray icon is off. If you move the executable, turn this option off and enable it again from the new location.
+- **Open editor after capture** — On by default. Turn it off to keep the editor in its previous state. An open window stays in place, and a hidden or minimized window stays that way. If RCapture can't copy the image, the editor opens so you can press `Ctrl+C` to try again.
+- **Start RCapture when I sign in** — Off by default. Turn it on to start with the editor hidden at Windows sign-in. If there is no tray icon and the global capture shortcut is unavailable, RCapture opens the editor. In **Settings**, click **Save** to retry the current shortcut, or choose a different one and save it. If you move the executable, turn this option off and enable it again from the new location.
 - **Show icon in the system tray** — On by default. Right-click the icon for **New capture**, **Open editor**, **Settings**, and **Exit**.
 
 ### Hide and reopen the editor

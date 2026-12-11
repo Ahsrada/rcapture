@@ -89,11 +89,10 @@ impl Capture {
         }
     }
 
-    pub fn update(&mut self, p: POINT, shift: bool) -> bool {
+    pub fn update(&mut self, p: POINT, shift: bool) {
         if self.origin.is_some() && self.mode != Mode::Area {
-            return false;
+            return;
         }
-        let previous = (self.hover, self.region);
         self.cursor = p;
         self.hover = if self.origin.is_none() {
             self.guide.button(p)
@@ -106,14 +105,18 @@ impl Capture {
                 targets::hit(&self.windows, p, shift)
             }
             Mode::Window => None,
-            Mode::Screen => Some(self.guide.monitor(p, self.bounds())),
+            Mode::Screen => Some(
+                self.region
+                    .filter(|r| r.contains(p))
+                    .unwrap_or_else(|| self.guide.monitor(p, self.bounds())),
+            ),
         };
-        previous != (self.hover, self.region)
     }
 
     pub fn set_mode(&mut self, mode: Mode, shift: bool) {
         if self.origin.is_none() {
             self.mode = mode;
+            self.region = None;
             self.update(self.cursor, shift);
         }
     }
@@ -174,7 +177,7 @@ impl Capture {
             if dc.is_invalid() {
                 return Err(E_FAIL.into());
             }
-            ui::overlay(dc, self, lang);
+            ui::overlay(dc, self, lang, self.bounds());
             let flushed = GdiFlush();
             ReleaseDC(Some(hwnd), dc);
             flushed.ok()?;
@@ -290,7 +293,7 @@ mod tests {
         let mut c = example();
         c.set_mode(Mode::key(VK_2).unwrap(), false);
         assert_eq!(c.region, Some(c.windows[0].client));
-        assert!(c.update(c.cursor, true));
+        c.update(c.cursor, true);
         assert_eq!(c.region, Some(c.windows[0].frame));
         assert!(c.down(c.cursor, true));
         c.update(c.cursor, false);
@@ -300,8 +303,42 @@ mod tests {
     }
 
     #[test]
+    fn damage_clears_old_borders_and_badges_without_repainting_the_desktop() {
+        let mut c = example();
+        let toolbar = c.guide.toolbar();
+        assert_eq!(ui::overlay_damage(&c, None, false), None);
+        assert_eq!(ui::overlay_damage(&c, None, true), Some(toolbar.inset(-1)));
+        assert!(c.down(POINT { x: 780, y: 450 }, false));
+        c.update(POINT { x: 790, y: 470 }, false);
+        let previous = c.region;
+        c.update(POINT { x: 725, y: 310 }, false);
+        let changed = ui::overlay_damage(&c, previous, false).unwrap();
+        // The old badge extends left of both selections, the new one above them.
+        assert_eq!(
+            changed,
+            RECT {
+                left: 667,
+                top: 272,
+                right: 801,
+                bottom: 473
+            }
+        );
+        assert_eq!(ui::overlay_damage(&c, c.region, false), None);
+        let previous = c.region;
+        c.update(c.origin.unwrap(), false);
+        assert!(c.region.is_none());
+        assert!(
+            ui::overlay_damage(&c, previous, false)
+                .unwrap()
+                .contains(POINT { x: 668, y: 273 })
+        );
+    }
+
+    #[test]
     fn display_mode_selects_one_monitor_and_all_displays_reuse_the_snapshot() {
         let mut c = example();
+        c.set_mode(Mode::Window, false);
+        assert_eq!(c.region, Some(c.windows[0].client));
         c.set_mode(Mode::key(VK_NUMPAD3).unwrap(), false);
         let single = c.region.unwrap();
         assert_eq!((single.width(), single.height()), (800, 600));

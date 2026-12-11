@@ -310,8 +310,7 @@ pub fn paint(hwnd: HWND, draw: impl FnOnce(HDC, RECT)) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut ps);
-        let mut r = RECT::default();
-        let _ = GetClientRect(hwnd, &mut r);
+        let r = ps.rcPaint;
         if r.width() > 0 && r.height() > 0 {
             let mem = CreateCompatibleDC(Some(dc));
             let buffer = CreateCompatibleBitmap(dc, r.width(), r.height());
@@ -319,8 +318,23 @@ pub fn paint(hwnd: HWND, draw: impl FnOnce(HDC, RECT)) {
                 draw(dc, r);
             } else {
                 let old = SelectObject(mem, buffer.into());
-                draw(mem, r);
-                let _ = BitBlt(dc, 0, 0, r.width(), r.height(), Some(mem), 0, 0, SRCCOPY);
+                // Keep client coordinates while buffering only the invalid rectangle.
+                if !old.is_invalid() && SetWindowOrgEx(mem, r.left, r.top, None).as_bool() {
+                    draw(mem, r);
+                    let _ = BitBlt(
+                        dc,
+                        r.left,
+                        r.top,
+                        r.width(),
+                        r.height(),
+                        Some(mem),
+                        r.left,
+                        r.top,
+                        SRCCOPY,
+                    );
+                } else {
+                    draw(dc, r);
+                }
                 SelectObject(mem, old);
             }
             let _ = DeleteObject(buffer.into());
@@ -749,10 +763,38 @@ fn capture_toolbar(dc: HDC, c: &Capture, lang: Language) {
     );
 }
 
-pub fn overlay(dc: HDC, c: &Capture, lang: Language) {
+pub fn overlay_damage(c: &Capture, previous: Option<RECT>, toolbar_changed: bool) -> Option<RECT> {
+    let mut area = toolbar_changed.then(|| c.guide.toolbar().inset(-1));
+    if previous != c.region {
+        for r in [previous, c.region].into_iter().flatten() {
+            let guide = c.guide.at_point(
+                POINT {
+                    x: r.left,
+                    y: r.top,
+                },
+                c.bounds(),
+            );
+            // The size badge can extend past either edge of a narrow selection.
+            for part in [r.inset(-2), guide.badge(r).inset(-1)] {
+                area = Some(match area {
+                    None => part,
+                    Some(old) => RECT {
+                        left: old.left.min(part.left),
+                        top: old.top.min(part.top),
+                        right: old.right.max(part.right),
+                        bottom: old.bottom.max(part.bottom),
+                    },
+                });
+            }
+        }
+    }
+    area
+}
+
+pub fn overlay(dc: HDC, c: &Capture, lang: Language, clip: RECT) {
     let (w, h) = (c.screen.width as i32, c.screen.height as i32);
     let screen = rect(0, 0, w, h);
-    image(dc, screen, &c.screen, screen);
+    image(dc, screen, &c.screen, clip);
     let region = c.region;
     let r = region.unwrap_or_default();
     unsafe {
@@ -760,13 +802,14 @@ pub fn overlay(dc: HDC, c: &Capture, lang: Language) {
         let pixel = CreateCompatibleBitmap(dc, 1, 1);
         let old = SelectObject(shade, pixel.into());
         fill(shade, rect(0, 0, 1, 1), 0x0b1323);
-        for part in [
+        for candidate in [
             rect(0, 0, w, r.top),
             rect(0, r.top, r.left, r.height()),
             rect(r.right, r.top, w - r.right, r.height()),
             rect(0, r.bottom, w, h - r.bottom),
         ] {
-            if part.width() > 0 && part.height() > 0 {
+            let mut part = RECT::default();
+            if IntersectRect(&mut part, &candidate, &clip).as_bool() {
                 let _ = GdiAlphaBlend(
                     dc,
                     part.left,
