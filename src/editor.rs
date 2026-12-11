@@ -3,6 +3,7 @@ use crate::{
     model::{Document, Kind, Mark, Point},
     refresh,
     render::Renderer,
+    settings::Language,
     ui::{self, Layout, RectExt},
 };
 use windows::{
@@ -27,6 +28,7 @@ pub enum Tool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Capture,
+    Settings,
     Copy,
     Save,
     Undo,
@@ -63,6 +65,7 @@ pub struct Editor {
     pub input: HWND,
     text: Option<TextEdit>,
     input_font: Owned<HFONT>,
+    pub lang: Language,
     pub base: Bitmap,
     output: Bitmap,
     pub doc: Document,
@@ -99,6 +102,7 @@ impl Editor {
             input,
             text: None,
             input_font: Owned::default(),
+            lang: Language::English,
             base: Bitmap::default(),
             output: Bitmap::default(),
             doc: Document::default(),
@@ -177,9 +181,9 @@ impl Editor {
 
     fn save(&mut self) -> Result<bool> {
         self.render()?;
-        if self.image().save_as(self.hwnd)? {
+        if self.image().save_as(self.hwnd, self.lang)? {
             self.doc.saved();
-            self.notify("PNG로 저장했습니다");
+            self.notify(self.lang.t("Saved as PNG", "PNG로 저장했습니다"));
             return Ok(true);
         }
         Ok(false)
@@ -192,7 +196,10 @@ impl Editor {
         let answer = unsafe {
             MessageBoxW(
                 Some(self.hwnd),
-                w!("편집한 이미지를 PNG로 저장할까요?\n저장하지 않으면 편집 내용이 사라집니다."),
+                &HSTRING::from(self.lang.t(
+                    "Save the edited image as a PNG?\nUnsaved edits will be lost.",
+                    "편집한 이미지를 PNG로 저장할까요?\n저장하지 않으면 편집 내용이 사라집니다.",
+                )),
                 w!("RCapture"),
                 MB_YESNOCANCEL | MB_ICONQUESTION,
             )
@@ -209,11 +216,11 @@ impl Editor {
             return Ok(());
         }
         match action {
-            Action::Capture => unreachable!(),
+            Action::Capture | Action::Settings => unreachable!(),
             Action::Copy => {
                 self.render()?;
                 self.image().copy(self.hwnd)?;
-                self.notify("복사됨");
+                self.notify(self.lang.t("Copied", "복사됨"));
                 return Ok(());
             }
             Action::Save => {
@@ -275,6 +282,7 @@ impl Editor {
         }
         if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
             return match key as u8 {
+                key if key == VK_OEM_COMMA.0 as u8 => Some(Action::Settings),
                 b'N' => Some(Action::Capture),
                 b'C' => Some(Action::Copy),
                 b'S' => Some(Action::Save),

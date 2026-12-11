@@ -1,9 +1,11 @@
 #![windows_subsystem = "windows"]
 
 mod bitmap;
+mod dialog;
 mod editor;
 mod model;
 mod render;
+mod settings;
 mod shortcut;
 mod ui;
 
@@ -20,9 +22,12 @@ use windows::{
 
 use bitmap::Bitmap;
 use editor::{Action, Editor};
+use settings::{Language, Settings};
+use shortcut::Shortcut;
 use ui::{Layout, RectExt};
 
 const TRAY: u32 = WM_APP + 1;
+const SHOW_EDITOR: u32 = WM_APP + 2;
 const CLEAR_NOTICE: usize = 1;
 
 struct Capture {
@@ -38,8 +43,9 @@ struct App {
     tray: NOTIFYICONDATAW,
     tray_active: bool,
     taskbar_created: u32,
-    shortcut: Option<shortcut::Shortcut>,
-    fallback: bool,
+    settings: Settings,
+    shortcut: Option<Shortcut>,
+    shortcut_label: Option<String>,
     capture: Option<Capture>,
     editor: Editor,
 }
@@ -80,6 +86,17 @@ fn main() {
 
 fn run() -> Result<()> {
     unsafe {
+        let start_hidden = std::env::args_os().skip(1).any(|arg| arg == "--tray");
+        if let Ok(existing) = FindWindowW(w!("RCapture.Editor"), w!("RCapture")) {
+            if !start_hidden {
+                PostMessageW(Some(existing), SHOW_EDITOR, WPARAM(0), LPARAM(0))?;
+            }
+            return Ok(());
+        }
+        let settings = Settings::load().unwrap_or_else(|error| {
+            error_box(None, error);
+            Settings::default()
+        });
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
         let icon = ui::app_icon(instance)?;
         let class = WNDCLASSW {
@@ -114,7 +131,7 @@ fn run() -> Result<()> {
         let overlay = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class.lpszClassName,
-            w!("RCapture 영역 선택"),
+            &HSTRING::from(overlay_title(settings.lang)),
             WS_POPUP,
             0,
             0,
@@ -125,15 +142,10 @@ fn run() -> Result<()> {
             Some(instance),
             None,
         )?;
-        let editor = Editor::new(window)?;
-        let shortcut = shortcut::Shortcut::install(window);
-        let fallback = RegisterHotKey(
-            Some(window),
-            1,
-            MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-            b'1' as u32,
-        )
-        .is_ok();
+        let mut editor = Editor::new(window)?;
+        editor.lang = settings.lang;
+        let shortcut = Shortcut::install(window, settings.hotkey, 1);
+        let shortcut_label = shortcut.as_ref().map(|_| settings.hotkey.to_string());
         let mut tray = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: window,
@@ -143,16 +155,7 @@ fn run() -> Result<()> {
             hIcon: icon,
             ..Default::default()
         };
-        let tip = if shortcut.is_some() {
-            "RCapture  ·  새 캡처 (Win+Shift+S)"
-        } else if fallback {
-            "RCapture  ·  새 캡처 (Ctrl+Shift+1)"
-        } else {
-            "RCapture  ·  새 캡처"
-        };
-        for (out, ch) in tray.szTip.iter_mut().zip(tip.encode_utf16()) {
-            *out = ch;
-        }
+        set_tip(&mut tray, settings.lang, shortcut_label.as_deref());
         let tray_active = Shell_NotifyIconW(NIM_ADD, &tray).as_bool();
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         APP.set(Some(App {
@@ -161,12 +164,15 @@ fn run() -> Result<()> {
             tray,
             tray_active,
             taskbar_created,
+            settings,
             shortcut,
-            fallback,
+            shortcut_label,
             capture: None,
             editor,
         }));
-        let _ = ShowWindow(window, SW_SHOW);
+        if !start_hidden || !tray_active {
+            let _ = ShowWindow(window, SW_SHOW);
+        }
         let mut msg = MSG::default();
         loop {
             let result = GetMessageW(&mut msg, None, 0, 0).0;
@@ -180,8 +186,8 @@ fn run() -> Result<()> {
                         return false;
                     }
                     let key = msg.wParam.0;
-                    let command =
-                        GetKeyState(VK_CONTROL.0 as i32) < 0 && matches!(key as u8, b'S' | b'N');
+                    let command = GetKeyState(VK_CONTROL.0 as i32) < 0
+                        && (matches!(key as u8, b'S' | b'N') || key == VK_OEM_COMMA.0 as usize);
                     if command || key == VK_RETURN.0 as usize || key == VK_ESCAPE.0 as usize {
                         let result = app
                             .editor
@@ -191,6 +197,8 @@ fn run() -> Result<()> {
                                     Ok(())
                                 } else if key as u8 == b'N' {
                                     app.start_capture()
+                                } else if key == VK_OEM_COMMA.0 as usize {
+                                    app.open_settings()
                                 } else {
                                     app.editor.act(Action::Save)
                                 }
@@ -211,13 +219,28 @@ fn run() -> Result<()> {
         if let Some(app) = APP.take() {
             drop(app.shortcut);
             let _ = Shell_NotifyIconW(NIM_DELETE, &app.tray);
-            let _ = UnregisterHotKey(Some(window), 1);
             let _ = DestroyWindow(overlay);
             let _ = DestroyWindow(window);
             let _ = DestroyIcon(icon);
         }
     }
     Ok(())
+}
+
+fn overlay_title(lang: Language) -> &'static str {
+    lang.t("RCapture · Select a region", "RCapture 영역 선택")
+}
+
+fn set_tip(tray: &mut NOTIFYICONDATAW, lang: Language, shortcut: Option<&str>) {
+    let capture = lang.t("New capture", "새 캡처");
+    let mut title = format!("RCapture  ·  {capture}");
+    if let Some(keys) = shortcut {
+        title.push_str(&format!(" ({keys})"));
+    }
+    tray.szTip.fill(0);
+    for (out, ch) in tray.szTip.iter_mut().zip(title.encode_utf16()) {
+        *out = ch;
+    }
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -248,6 +271,50 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 impl App {
+    fn open_settings(&mut self) -> Result<()> {
+        if self.capture.is_some() || self.editor.dragging() {
+            return Ok(());
+        }
+        self.editor.finish_text(true)?;
+        dialog::show(self)?;
+        refresh(self.window);
+        Ok(())
+    }
+
+    fn apply_settings(&mut self, next: Settings) -> Result<()> {
+        // Register first so a conflict or a failed write leaves the old shortcut active.
+        let change = next.hotkey != self.settings.hotkey || self.shortcut.is_none();
+        let replacement = if change {
+            let id = self.shortcut.as_ref().map_or(1, |current| 3 - current.id());
+            let new = Shortcut::install(self.window, next.hotkey, id).ok_or_else(|| {
+                Error::new(
+                    E_FAIL,
+                    next.lang.t(
+                        "This shortcut is unavailable. Choose a different combination.",
+                        "이 단축키는 사용할 수 없습니다. 다른 조합을 선택하세요.",
+                    ),
+                )
+            })?;
+            Some(new)
+        } else {
+            None
+        };
+        next.save(self.settings)?;
+        if let Some(new) = replacement {
+            self.shortcut = Some(new);
+            self.shortcut_label = Some(next.hotkey.to_string());
+        }
+        self.settings = next;
+        self.editor.lang = next.lang;
+        self.editor.notice = "";
+        set_tip(&mut self.tray, next.lang, self.shortcut_label.as_deref());
+        unsafe {
+            let _ = SetWindowTextW(self.overlay, &HSTRING::from(overlay_title(next.lang)));
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.tray);
+        }
+        Ok(())
+    }
+
     fn show(&self) {
         unsafe {
             let _ = ShowWindow(
@@ -259,6 +326,9 @@ impl App {
                 },
             );
             let _ = SetForegroundWindow(self.window);
+            if self.editor.editing_text() {
+                let _ = SetFocus(Some(self.editor.input));
+            }
             refresh(self.window);
         }
     }
@@ -321,10 +391,27 @@ impl App {
     fn tray_menu(&mut self) -> Result<()> {
         unsafe {
             let menu = CreatePopupMenu()?;
-            let _ = AppendMenuW(menu, MF_STRING, 1, w!("새 캡처"));
-            let _ = AppendMenuW(menu, MF_STRING, 2, w!("편집기 열기"));
+            let lang = self.settings.lang;
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                1,
+                &HSTRING::from(lang.t("New capture", "새 캡처")),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                2,
+                &HSTRING::from(lang.t("Open editor", "편집기 열기")),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                4,
+                &HSTRING::from(lang.t("Settings", "설정")),
+            );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, 3, w!("종료"));
+            let _ = AppendMenuW(menu, MF_STRING, 3, &HSTRING::from(lang.t("Exit", "종료")));
             let mut pos = POINT::default();
             let _ = GetCursorPos(&mut pos);
             let _ = SetForegroundWindow(self.window);
@@ -344,6 +431,7 @@ impl App {
                 1 => self.start_capture()?,
                 2 => self.show(),
                 3 => self.quit()?,
+                4 => self.open_settings()?,
                 _ => {}
             }
         }
@@ -352,6 +440,9 @@ impl App {
 
     fn quit(&mut self) -> Result<()> {
         self.editor.finish_text(true)?;
+        if self.editor.doc.modified() {
+            self.show();
+        }
         if self.editor.may_discard()? {
             unsafe {
                 PostQuitMessage(0);
@@ -370,7 +461,7 @@ impl App {
                 return Ok(false);
             };
             match msg {
-                WM_PAINT => ui::paint(hwnd, |dc, _| ui::overlay(dc, c, hwnd)),
+                WM_PAINT => ui::paint(hwnd, |dc, _| ui::overlay(dc, c, hwnd, self.settings.lang)),
                 WM_SETCURSOR => ui::cursor(IDC_CROSS),
                 WM_LBUTTONDOWN => {
                     c.origin = Some(p);
@@ -407,8 +498,7 @@ impl App {
                         &layout,
                         e,
                         self.tray.hIcon,
-                        self.shortcut.is_some(),
-                        self.fallback,
+                        self.shortcut_label.as_deref(),
                         self.tray_active,
                     )
                 });
@@ -470,11 +560,31 @@ impl App {
                 None
             }
             WM_KEYDOWN => e.key(wp.0),
+            WM_CLOSE if self.tray_active => {
+                e.cancel_drag();
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                None
+            }
             WM_CLOSE => {
                 self.quit()?;
                 None
             }
-            WM_HOTKEY => Some(Action::Capture),
+            SHOW_EDITOR => {
+                if self.capture.is_none() {
+                    self.show();
+                }
+                None
+            }
+            WM_HOTKEY
+                if self
+                    .shortcut
+                    .as_ref()
+                    .is_some_and(|s| wp.0 == s.id() as usize) =>
+            {
+                Some(Action::Capture)
+            }
             WM_TIMER if wp.0 == CLEAR_NOTICE => {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), CLEAR_NOTICE);
@@ -493,15 +603,18 @@ impl App {
             }
             _ if msg == self.taskbar_created && msg != 0 => {
                 self.tray_active = unsafe { Shell_NotifyIconW(NIM_ADD, &self.tray).as_bool() };
+                if !self.tray_active && self.capture.is_none() {
+                    self.show();
+                }
                 None
             }
             _ => return Ok(false),
         };
         if let Some(action) = action {
-            if action == Action::Capture {
-                self.start_capture()?;
-            } else {
-                self.editor.act(action)?;
+            match action {
+                Action::Capture => self.start_capture()?,
+                Action::Settings => self.open_settings()?,
+                _ => self.editor.act(action)?,
             }
         }
         Ok(true)

@@ -1,3 +1,4 @@
+use crate::settings::Language;
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
@@ -198,7 +199,7 @@ impl Bitmap {
         }
     }
 
-    pub fn save_as(&self, owner: HWND) -> Result<bool> {
+    pub fn save_as(&self, owner: HWND, lang: Language) -> Result<bool> {
         let _apartment = Apartment::enter()?;
         let path = unsafe {
             let dialog: IFileSaveDialog =
@@ -210,9 +211,10 @@ impl Bitmap {
                 | FOS_OVERWRITEPROMPT
                 | FOS_STRICTFILETYPES;
             dialog.SetOptions(options)?;
-            dialog.SetTitle(w!("PNG 이미지 저장"))?;
+            dialog.SetTitle(&HSTRING::from(lang.t("Save PNG Image", "PNG 이미지 저장")))?;
+            let filter = HSTRING::from(lang.t("PNG Image (*.png)", "PNG 이미지 (*.png)"));
             dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-                pszName: w!("PNG 이미지 (*.png)"),
+                pszName: PCWSTR(filter.as_ptr()),
                 pszSpec: w!("*.png"),
             }])?;
             dialog.SetDefaultExtension(w!("png"))?;

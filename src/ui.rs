@@ -2,6 +2,7 @@ use crate::{
     Bitmap, Capture,
     editor::{Action, Editor, Tool},
     model::{Kind, Point},
+    settings::Language,
 };
 use windows::{
     Win32::{
@@ -20,13 +21,13 @@ const WHITE: u32 = 0xffffff;
 const ACCENT: u32 = 0xe34239;
 const TINT: u32 = 0xffedea;
 pub const COLORS: [u32; 6] = [0xf43e42, 0xff9c16, 0x0ba875, 0x2276ee, 0x9350e8, 0x202631];
-const TOOLS: [(Tool, &str); 6] = [
-    (Tool::Select, "선택"),
-    (Tool::Arrow, "화살표"),
-    (Tool::Line, "직선"),
-    (Tool::Rect, "사각형"),
-    (Tool::Oval, "타원"),
-    (Tool::Text, "텍스트"),
+const TOOLS: [(Tool, &str, &str); 6] = [
+    (Tool::Select, "Select", "선택"),
+    (Tool::Arrow, "Arrow", "화살표"),
+    (Tool::Line, "Line", "직선"),
+    (Tool::Rect, "Box", "사각형"),
+    (Tool::Oval, "Oval", "타원"),
+    (Tool::Text, "Text", "텍스트"),
 ];
 
 pub trait RectExt {
@@ -128,6 +129,7 @@ impl Layout {
     fn buttons(&self, editing: bool, mut button: impl FnMut(Action, RECT)) {
         let s = |n| self.px(n);
         let (w, h) = (self.client.width(), self.client.height());
+        button(Action::Settings, rect(w - s(94), s(12), s(76), s(38)));
         if self.image.width() == 0 {
             button(
                 Action::Capture,
@@ -137,15 +139,15 @@ impl Layout {
         }
         button(Action::Capture, rect(s(158), s(12), s(104), s(38)));
         for (action, x, width) in [
-            (Action::Undo, 340, 38),
-            (Action::Redo, 298, 38),
-            (Action::Delete, 256, 38),
-            (Action::Save, 202, 86),
-            (Action::Copy, 106, 88),
+            (Action::Undo, 402, 38),
+            (Action::Redo, 360, 38),
+            (Action::Delete, 318, 44),
+            (Action::Save, 266, 78),
+            (Action::Copy, 180, 78),
         ] {
             button(action, rect(w - s(x), s(12), s(width), s(38)));
         }
-        for (i, (tool, _)) in TOOLS.iter().enumerate() {
+        for (i, (tool, _, _)) in TOOLS.iter().enumerate() {
             button(
                 Action::Tool(*tool),
                 rect(s(9), s(72 + i as i32 * 59), s(58), s(54)),
@@ -372,7 +374,7 @@ fn image(dc: HDC, r: RECT, b: &Bitmap) {
     }
 }
 
-pub fn overlay(dc: HDC, c: &Capture, hwnd: HWND) {
+pub fn overlay(dc: HDC, c: &Capture, hwnd: HWND, lang: Language) {
     let (w, h) = (c.screen.width as i32, c.screen.height as i32);
     let s = |v: i32| v * unsafe { GetDpiForWindow(hwnd) } as i32 / 96;
     image(dc, rect(0, 0, w, h), &c.screen);
@@ -430,7 +432,10 @@ pub fn overlay(dc: HDC, c: &Capture, hwnd: HWND) {
         label(
             dc,
             hint,
-            "드래그로 영역 선택     ·     Esc로 취소",
+            lang.t(
+                "Drag to select an area     ·     Esc to cancel",
+                "드래그로 영역 선택     ·     Esc로 취소",
+            ),
             s(15),
             WHITE,
             true,
@@ -493,7 +498,7 @@ fn tool_icon(dc: HDC, l: &Layout, r: RECT, tool: Tool, color: u32) {
     }
 }
 
-fn welcome(dc: HDC, l: &Layout, hotkey: bool, fallback: bool, tray: bool) {
+fn welcome(dc: HDC, l: &Layout, hotkey: Option<&str>, tray: bool, lang: Language) {
     let s = |v| l.px(v);
     let x = l.client.width() / 2;
     let y = l.client.height() / 2;
@@ -531,24 +536,35 @@ fn welcome(dc: HDC, l: &Layout, hotkey: bool, fallback: bool, tray: bool) {
     label(
         dc,
         panel(-270, -24, 540, 44),
-        "원하는 영역을 캡처하세요",
+        lang.t(
+            "Capture any area of your screen",
+            "원하는 영역을 캡처하세요",
+        ),
         s(25),
         INK,
         true,
     );
-    let hint = if hotkey {
-        "어느 화면에서나 Win + Shift + S로 캡처할 수 있습니다"
-    } else if fallback {
-        "어느 화면에서나 Ctrl + Shift + 1을 눌러 캡처할 수 있습니다"
-    } else {
-        "전역 단축키가 사용 중입니다. 이 창에서 Ctrl + N을 누르세요"
+    let hint = match hotkey {
+        Some(key) => format!(
+            "{key}  ·  {}",
+            lang.t("Capture from any screen", "어느 화면에서나 캡처")
+        ),
+        None => lang
+            .t(
+                "Global shortcut unavailable. Press Ctrl+N in this window.",
+                "전역 단축키를 사용할 수 없습니다. 이 창에서 Ctrl+N을 누르세요.",
+            )
+            .to_owned(),
     };
-    label(dc, panel(-305, 109, 610, 32), hint, s(14), MUTED, false);
+    label(dc, panel(-305, 109, 610, 32), &hint, s(14), MUTED, false);
     if tray {
         label(
             dc,
             rect(0, l.client.bottom - s(53), l.client.width(), s(30)),
-            "최소화하면 시스템 트레이에서 대기합니다",
+            lang.t(
+                "Closing the window keeps RCapture in the system tray. Right-click the tray icon to exit.",
+                "창을 닫아도 트레이에서 대기합니다. 종료하려면 트레이 아이콘을 우클릭하세요.",
+            ),
             s(12),
             MUTED,
             false,
@@ -556,18 +572,11 @@ fn welcome(dc: HDC, l: &Layout, hotkey: bool, fallback: bool, tray: bool) {
     }
 }
 
-pub fn editor(
-    dc: HDC,
-    l: &Layout,
-    e: &Editor,
-    icon: HICON,
-    hotkey: bool,
-    fallback: bool,
-    tray: bool,
-) {
+pub fn editor(dc: HDC, l: &Layout, e: &Editor, icon: HICON, hotkey: Option<&str>, tray: bool) {
     let s = |v| l.px(v);
     let (w, h) = (l.client.width(), l.client.height());
     let ready = e.base.width != 0;
+    let lang = e.lang;
     fill(dc, l.client, LIGHT);
     fill(dc, rect(0, 0, w, s(62)), WHITE);
     fill(dc, rect(0, s(62), w, 1), BORDER);
@@ -648,20 +657,21 @@ pub fn editor(
             );
             let status = if let Some(hover) = e.hover {
                 match hover {
-                    Action::Capture => "새 캡처   Ctrl+N",
-                    Action::Undo => "실행 취소   Ctrl+Z",
-                    Action::Redo => "다시 실행   Ctrl+Y",
-                    Action::Delete => "삭제   Del",
-                    Action::Save => "PNG 저장   Ctrl+S",
-                    Action::Copy => "비트맵 복사   Ctrl+C",
-                    Action::Tool(Tool::Select) => "선택 및 이동   V",
-                    Action::Tool(Tool::Arrow) => "화살표   A",
-                    Action::Tool(Tool::Line) => "직선   L",
-                    Action::Tool(Tool::Rect) => "사각형   R",
-                    Action::Tool(Tool::Oval) => "타원   O",
-                    Action::Tool(Tool::Text) => "텍스트   T",
-                    Action::Width(_) => "굵기 / 글자 크기",
-                    Action::Color(_) => "색상 변경",
+                    Action::Capture => lang.t("New capture   Ctrl+N", "새 캡처   Ctrl+N"),
+                    Action::Settings => lang.t("Settings   Ctrl+,", "설정   Ctrl+,"),
+                    Action::Undo => lang.t("Undo   Ctrl+Z", "실행 취소   Ctrl+Z"),
+                    Action::Redo => lang.t("Redo   Ctrl+Y", "다시 실행   Ctrl+Y"),
+                    Action::Delete => lang.t("Delete   Del", "삭제   Del"),
+                    Action::Save => lang.t("Save PNG   Ctrl+S", "PNG 저장   Ctrl+S"),
+                    Action::Copy => lang.t("Copy image   Ctrl+C", "비트맵 복사   Ctrl+C"),
+                    Action::Tool(Tool::Select) => lang.t("Select and move   V", "선택 및 이동   V"),
+                    Action::Tool(Tool::Arrow) => lang.t("Arrow   A", "화살표   A"),
+                    Action::Tool(Tool::Line) => lang.t("Line   L", "직선   L"),
+                    Action::Tool(Tool::Rect) => lang.t("Rectangle   R", "사각형   R"),
+                    Action::Tool(Tool::Oval) => lang.t("Oval   O", "타원   O"),
+                    Action::Tool(Tool::Text) => lang.t("Text   T", "텍스트   T"),
+                    Action::Width(_) => lang.t("Line width / text size", "굵기 / 글자 크기"),
+                    Action::Color(_) => lang.t("Change color", "색상 변경"),
                     Action::FinishText(_) => "",
                 }
             } else if e
@@ -669,14 +679,20 @@ pub fn editor(
                 .selected
                 .is_some_and(|i| matches!(e.doc.marks[i].kind, Kind::Text(_)))
             {
-                "드래그로 이동 · 더블클릭으로 수정"
+                lang.t(
+                    "Drag moves · Double-click edits",
+                    "드래그로 이동 · 더블클릭으로 수정",
+                )
             } else if e.doc.selected.is_some() {
-                "드래그로 이동   ·   Del로 삭제"
+                lang.t(
+                    "Drag to move · Del to delete",
+                    "드래그로 이동   ·   Del로 삭제",
+                )
             } else {
                 match e.tool {
-                    Tool::Select => "편집할 요소를 클릭하세요",
-                    Tool::Text => "클릭해서 글자 입력",
-                    _ => "드래그해서 그리기",
+                    Tool::Select => lang.t("Click an item to edit it", "편집할 요소를 클릭하세요"),
+                    Tool::Text => lang.t("Click to add text", "클릭해서 글자 입력"),
+                    _ => lang.t("Drag to draw", "드래그해서 그리기"),
                 }
             };
             if w >= s(824) {
@@ -715,7 +731,7 @@ pub fn editor(
             );
         }
     } else {
-        welcome(dc, l, hotkey, fallback, tray);
+        welcome(dc, l, hotkey, tray, lang);
     }
 
     l.buttons(e.editing_text(), |a, r| {
@@ -730,11 +746,11 @@ pub fn editor(
                     rounded(dc, r, s(8), if active { TINT } else { LIGHT });
                 }
                 tool_icon(dc, l, r, tool, color);
-                if let Some((_, name)) = TOOLS.iter().find(|(t, _)| *t == tool) {
+                if let Some(&(_, en, ko)) = TOOLS.iter().find(|(t, _, _)| *t == tool) {
                     label(
                         dc,
                         rect(r.left, r.top + s(30), r.width(), s(20)),
-                        name,
+                        lang.t(en, ko),
                         s(12),
                         color,
                         active,
@@ -767,22 +783,24 @@ pub fn editor(
                 rounded(dc, rect(x - s(11), y - t / 2, s(22), t), t / 2, INK);
             }
             _ => {
-                let primary = matches!(a, Action::Copy | Action::FinishText(true)) || !ready;
+                let primary = matches!(a, Action::Copy | Action::FinishText(true))
+                    || a == Action::Capture && !ready;
                 let (text, sz) = match a {
-                    Action::Capture if !ready => ("＋   새 캡처", 17),
-                    Action::Capture => ("＋ 새 캡처", 14),
+                    Action::Capture if !ready => (lang.t("＋   New capture", "＋   새 캡처"), 17),
+                    Action::Capture => (lang.t("New capture", "＋ 새 캡처"), 14),
+                    Action::Settings => (lang.t("Settings", "설정"), 14),
                     Action::Undo => ("↶", 24),
                     Action::Redo => ("↷", 24),
-                    Action::Delete => ("삭제", 12),
-                    Action::Save => ("저장", 14),
-                    Action::Copy => ("복사", 14),
-                    Action::FinishText(true) => ("완료  Enter", 13),
-                    Action::FinishText(false) => ("취소  Esc", 13),
+                    Action::Delete => (lang.t("Delete", "삭제"), 12),
+                    Action::Save => (lang.t("Save", "저장"), 14),
+                    Action::Copy => (lang.t("Copy", "복사"), 14),
+                    Action::FinishText(true) => (lang.t("Done  Enter", "완료  Enter"), 13),
+                    Action::FinishText(false) => (lang.t("Cancel  Esc", "취소  Esc"), 13),
                     _ => unreachable!(),
                 };
                 if primary {
                     rounded(dc, r, s(8), if hovered { 0xc93630 } else { ACCENT });
-                } else if a == Action::Save || a == Action::Capture {
+                } else if matches!(a, Action::Save | Action::Capture | Action::Settings) {
                     rounded(dc, r, s(8), BORDER);
                     rounded(dc, r.inset(1), s(7), if hovered { LIGHT } else { WHITE });
                 } else if hovered {
