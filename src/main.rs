@@ -29,7 +29,7 @@ use windows::{
 };
 
 use bitmap::Bitmap;
-use capture::{Capture, Mode};
+use capture::{Button, Capture, Mode};
 use editor::{Action, Editor};
 use settings::{Language, Settings};
 use shortcut::Shortcut;
@@ -38,6 +38,12 @@ use ui::RectExt;
 const TRAY: u32 = WM_APP + 1;
 const SHOW_EDITOR: u32 = WM_APP + 2;
 const CLEAR_NOTICE: usize = 1;
+
+enum CaptureEnd {
+    Cancel,
+    OpenEditor,
+    Image(RECT),
+}
 
 struct App {
     window: HWND,
@@ -180,8 +186,6 @@ fn run() -> Result<()> {
         }));
         if !start_hidden || (settings.show_tray && !tray_active) {
             let _ = ShowWindow(window, SW_SHOW);
-        } else if !tray_active {
-            let _ = ShowWindow(window, SW_SHOWMINNOACTIVE);
         }
         let mut msg = MSG::default();
         loop {
@@ -285,9 +289,6 @@ impl App {
         }
         self.editor.finish_text(true)?;
         dialog::show(self, action)?;
-        if !self.tray_active && !unsafe { IsWindowVisible(self.window) }.as_bool() {
-            self.show();
-        }
         refresh(self.window);
         Ok(())
     }
@@ -351,8 +352,8 @@ impl App {
         }
     }
 
-    fn capture_screen(&self, restore: SHOW_WINDOW_CMD) -> Result<(Bitmap, i32, i32)> {
-        if restore != SW_SHOW {
+    fn capture_screen(&self, editor_visible: bool) -> Result<(Bitmap, i32, i32)> {
+        if !editor_visible {
             return Bitmap::capture();
         }
         unsafe {
@@ -385,66 +386,50 @@ impl App {
             let mut pointer = POINT::default();
             let _ = GetCursorPos(&mut pointer);
             self.editor.finish_text(true)?;
-            let restore = if !IsWindowVisible(self.window).as_bool() {
-                SW_HIDE
-            } else if IsIconic(self.window).as_bool() {
-                SW_SHOWMINNOACTIVE
-            } else {
-                SW_SHOW
-            };
+            let editor_visible =
+                IsWindowVisible(self.window).as_bool() && !IsIconic(self.window).as_bool();
             let result = (|| {
-                let snapshot = self.capture_screen(restore)?;
+                let snapshot = self.capture_screen(editor_visible)?;
                 let (_, x, y) = snapshot;
-                let capture = Capture::new(snapshot, pointer, restore, self.window, self.overlay);
+                let capture = Capture::new(snapshot, pointer, self.window, self.overlay);
                 capture.present(self.overlay, x, y, self.settings.lang)?;
                 self.capture = Some(capture);
                 let _ = SetForegroundWindow(self.overlay);
                 Ok(())
             })();
+            // The legacy path hides the editor only until the overlay covers it.
+            if editor_visible && !IsWindowVisible(self.window).as_bool() {
+                let _ = ShowWindow(self.window, SW_SHOWNA);
+            }
             if result.is_err() {
                 let _ = ShowWindow(self.overlay, SW_HIDE);
-                if restore == SW_SHOW {
-                    self.show();
-                }
             }
             result
         }
     }
 
-    fn finish_capture(&mut self, region: Option<RECT>) {
+    fn finish_capture(&mut self, end: CaptureEnd) {
         let Some(capture) = self.capture.take() else {
             return;
         };
         unsafe {
             let _ = ReleaseCapture();
         }
-        let restore = capture.restore;
-        let display = if let Some(r) = region {
-            self.editor.load(capture.into_image(r));
-            if self.settings.open_after_capture {
-                SW_SHOW
-            } else if self.tray_active {
-                SW_HIDE
-            } else {
-                SW_SHOWMINNOACTIVE
+        let open_editor = match end {
+            CaptureEnd::Cancel => false,
+            CaptureEnd::OpenEditor => true,
+            CaptureEnd::Image(r) => {
+                self.editor.load(capture.into_image(r));
+                self.settings.open_after_capture
             }
-        } else if restore == SW_HIDE && !self.tray_active {
-            SW_SHOW
-        } else {
-            restore
         };
-        // Put the editor in its final state before uncovering the desktop.
-        if display == SW_SHOW {
+        if open_editor {
             self.show();
-        } else {
-            unsafe {
-                let _ = ShowWindow(self.window, display);
-            }
         }
         unsafe {
             let _ = ShowWindow(self.overlay, SW_HIDE);
         }
-        if region.is_some() && self.editor.act(Action::Copy).is_err() {
+        if matches!(end, CaptureEnd::Image(_)) && self.editor.act(Action::Copy).is_err() {
             self.editor.notify(self.settings.lang.t(
                 "Copy failed. Press Ctrl+C to retry.",
                 "복사 실패 · Ctrl+C로 다시 시도하세요",
@@ -534,6 +519,9 @@ impl App {
                         unsafe {
                             SetCapture(hwnd);
                         }
+                    } else if c.hover == Some(Button::OpenEditor) {
+                        self.finish_capture(CaptureEnd::OpenEditor);
+                        return Ok(true);
                     }
                     refresh(hwnd);
                 }
@@ -545,14 +533,17 @@ impl App {
                 }
                 WM_LBUTTONUP if c.origin.is_some() => {
                     c.update(p, shift());
-                    let region = c.region;
-                    self.finish_capture(region);
+                    let end = c.region.map_or(CaptureEnd::Cancel, CaptureEnd::Image);
+                    self.finish_capture(end);
                 }
                 WM_KEYDOWN if key == VK_RETURN && shift() => {
                     let all = c.bounds();
-                    self.finish_capture(Some(all));
+                    self.finish_capture(CaptureEnd::Image(all));
                 }
-                WM_KEYDOWN if key == VK_ESCAPE => self.finish_capture(None),
+                WM_KEYDOWN if key == VK_E && c.origin.is_none() => {
+                    self.finish_capture(CaptureEnd::OpenEditor);
+                }
+                WM_KEYDOWN if key == VK_ESCAPE => self.finish_capture(CaptureEnd::Cancel),
                 WM_KEYDOWN | WM_KEYUP if key == VK_SHIFT => {
                     if c.update(c.cursor, msg == WM_KEYDOWN) {
                         refresh(hwnd);
@@ -566,8 +557,8 @@ impl App {
                     }
                 }
                 WM_RBUTTONDOWN | WM_CLOSE | WM_CANCELMODE | WM_DISPLAYCHANGE
-                | WM_CAPTURECHANGED => self.finish_capture(None),
-                WM_ACTIVATEAPP if wp.0 == 0 => self.finish_capture(None),
+                | WM_CAPTURECHANGED => self.finish_capture(CaptureEnd::Cancel),
+                WM_ACTIVATEAPP if wp.0 == 0 => self.finish_capture(CaptureEnd::Cancel),
                 _ => return Ok(false),
             }
             return Ok(true);
@@ -670,19 +661,17 @@ impl App {
                 e.cancel_drag();
                 None
             }
-            WM_CLOSE if self.tray_active => {
+            WM_CLOSE => {
                 e.cancel_drag();
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
                 None
             }
-            WM_CLOSE => {
-                self.quit()?;
-                None
-            }
             SHOW_EDITOR => {
-                if self.capture.is_none() {
+                if self.capture.is_some() {
+                    self.finish_capture(CaptureEnd::OpenEditor);
+                } else {
                     self.show();
                 }
                 None

@@ -1,6 +1,6 @@
 use crate::{
     Bitmap, Capture,
-    capture::Mode,
+    capture::{Button, Mode},
     editor::{Action, Editor, TOOLS, Tool},
     model::{Kind, Point},
     settings::Language,
@@ -581,7 +581,7 @@ impl CaptureGuide {
 
     pub fn toolbar(&self) -> RECT {
         let b = self.bounds;
-        let width = self.px(392).min(b.width());
+        let width = self.px(516).min(b.width());
         let height = self.px(76).min(b.height());
         rect(
             b.left + (b.width() - width) / 2,
@@ -591,7 +591,7 @@ impl CaptureGuide {
         )
     }
 
-    fn buttons(&self) -> [(Mode, RECT); 3] {
+    fn buttons(&self) -> [(Button, RECT); 4] {
         let r = self.toolbar();
         let left = r.left + self.px(6);
         let width = r.width() - self.px(12);
@@ -604,17 +604,18 @@ impl CaptureGuide {
             )
         };
         [
-            (Mode::Area, btn(0, 29)),
-            (Mode::Window, btn(29, 62)),
-            (Mode::Screen, btn(62, 100)),
+            (Button::Mode(Mode::Area), btn(0, 20)),
+            (Button::Mode(Mode::Window), btn(20, 42)),
+            (Button::Mode(Mode::Screen), btn(42, 70)),
+            (Button::OpenEditor, btn(71, 100)),
         ]
     }
 
-    pub fn button(&self, p: POINT) -> Option<Mode> {
+    pub fn button(&self, p: POINT) -> Option<Button> {
         self.buttons()
             .into_iter()
             .find(|(_, r)| r.contains(p))
-            .map(|(mode, _)| mode)
+            .map(|(button, _)| button)
     }
 
     pub fn monitor(&self, p: POINT, desktop: RECT) -> RECT {
@@ -650,18 +651,18 @@ fn capture_hint_centers_on_each_monitor_at_its_own_scale() {
     let origin = POINT { x: -1920, y: -1440 };
     let desktop = rect(0, 0, 4480, 2520);
     for (monitor, dpi, hint) in [
-        (rect(-1920, -240, 1920, 1080), 96, rect(764, 1232, 392, 76)),
-        (rect(640, -1440, 1920, 1440), 144, rect(3226, 48, 588, 114)),
-        (rect(0, 0, 2560, 1080), 120, rect(2955, 1480, 490, 95)),
+        (rect(-1920, -240, 1920, 1080), 96, rect(702, 1232, 516, 76)),
+        (rect(640, -1440, 1920, 1440), 144, rect(3133, 48, 774, 114)),
+        (rect(0, 0, 2560, 1080), 120, rect(2877, 1480, 645, 95)),
     ] {
         let guide = CaptureGuide::from_monitor(monitor, origin, desktop, dpi).unwrap();
         assert_eq!(guide.toolbar(), hint);
-        for (mode, r) in guide.buttons() {
+        for (button, r) in guide.buttons() {
             let p = POINT {
                 x: (r.left + r.right) / 2,
                 y: (r.top + r.bottom) / 2,
             };
-            assert_eq!(guide.button(p), Some(mode));
+            assert_eq!(guide.button(p), Some(button));
             assert_eq!(guide.monitor(p, desktop), guide.bounds);
         }
     }
@@ -682,14 +683,18 @@ fn capture_toolbar(dc: HDC, c: &Capture, lang: Language) {
     let s = |n| guide.px(n);
     let bar = guide.toolbar();
     rounded(dc, bar, s(12), INK);
-    for (mode, r) in guide.buttons() {
-        let (key, name) = match mode {
-            Mode::Area => ("1", lang.t("Area", "영역")),
-            Mode::Window => ("2", lang.t("Window", "창")),
-            Mode::Screen => ("3", lang.t("Full screen", "전체 화면")),
+    for (button, r) in guide.buttons() {
+        let (key, name) = match button {
+            Button::Mode(Mode::Area) => ("1", lang.t("Area", "영역")),
+            Button::Mode(Mode::Window) => ("2", lang.t("Window", "창")),
+            Button::Mode(Mode::Screen) => ("3", lang.t("Full screen", "전체 화면")),
+            Button::OpenEditor => {
+                fill(dc, rect(r.left - s(3), r.top + s(7), s(1), s(24)), 0x435067);
+                ("E", lang.t("Open editor", "편집기 열기"))
+            }
         };
-        let active = c.mode == mode;
-        if active || c.hover == Some(mode) {
+        let active = button == Button::Mode(c.mode);
+        if active || c.hover == Some(button) {
             rounded(
                 dc,
                 r.inset(s(1)),
@@ -870,19 +875,25 @@ fn welcome(dc: HDC, l: &Layout, hotkey: Option<&str>, tray: bool, lang: Language
             .to_owned(),
     };
     label(dc, panel(-305, 109, 610, 32), &hint, s(14), MUTED, false);
-    if tray {
-        label(
-            dc,
-            rect(0, l.client.bottom - s(53), l.client.width(), s(30)),
-            lang.t(
-                "Closing the window keeps RCapture in the system tray. Right-click the tray icon to exit.",
-                "창을 닫아도 트레이에서 대기합니다. 종료하려면 트레이 아이콘을 우클릭하세요.",
-            ),
-            s(12),
-            MUTED,
-            false,
-        );
-    }
+    let background = if tray {
+        lang.t(
+            "RCapture keeps running when you close the window. Right-click the tray icon to exit.",
+            "창을 닫아도 RCapture는 계속 실행됩니다. 종료하려면 트레이 아이콘을 우클릭하세요.",
+        )
+    } else {
+        lang.t(
+            "Closing hides the editor. Run RCapture.exe again to reopen it.",
+            "창을 닫아도 앱은 계속 실행됩니다. 편집기를 다시 열려면 RCapture.exe를 실행하세요.",
+        )
+    };
+    label(
+        dc,
+        rect(0, l.client.bottom - s(53), l.client.width(), s(30)),
+        background,
+        s(12),
+        MUTED,
+        false,
+    );
 }
 
 pub fn editor(dc: HDC, l: &Layout, e: &mut Editor, icon: HICON, hotkey: Option<&str>, tray: bool) {

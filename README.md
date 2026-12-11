@@ -6,15 +6,15 @@ RCapture is a Windows screenshot editor inspired by Skitch. Its top priorities a
 
 Built in Rust with native Windows APIs, RCapture runs from a single executable.
 
-**[Download RCapture.exe for Windows x64](https://github.com/Ahsrada/rcapture/releases/latest/download/RCapture.exe)** · [Release notes](https://github.com/Ahsrada/rcapture/releases/latest) · [Privacy](#privacy) · [MIT License](LICENSE)
+**[Download RCapture.exe for Windows x64](https://github.com/Ahsrada/rcapture/releases/latest/download/RCapture.exe)** · [Privacy](#privacy) · [MIT License](LICENSE)
 
 ![RCapture editor showing a chart with a red arrow and a circle marking launch day](docs/editor.png)
 
 ## Capture and annotate
 
-Run `RCapture.exe` and press `Win+Shift+S`, or click **New capture** in the editor. The capture toolbar opens on the monitor under the pointer. Click a mode on the toolbar or press its shortcut.
+Run `RCapture.exe` and press `Win+Shift+S`, or click **New capture** in the editor. The capture toolbar opens on the monitor under the pointer. Click a capture mode or press its shortcut. The fourth button, **Open editor** (`E`), returns you to the editor without creating a new capture or changing the clipboard.
 
-![Capture toolbar with Area, Window and Full screen modes](docs/capture.png)
+![Capture toolbar with Area, Window, Full screen, and Open editor buttons](docs/capture.png)
 
 | Mode | How to capture |
 | --- | --- |
@@ -51,12 +51,13 @@ When zoomed in or when the image exceeds the window, hold `Space` for the hand c
 | Shortcut | Action |
 | --- | --- |
 | `Win+Shift+S` | Capture from any app (default) |
+| `E` on the capture toolbar | Open the editor |
 | `Ctrl+N` | Start a new capture from the editor |
 | `+` / `-` / `1` | Zoom in / Zoom out / Actual size |
 | `V` | Select |
 | `Q` | Arrow |
 | `W` | Line |
-| `E` | Rectangle |
+| `E` in the editor | Rectangle |
 | `R` | Oval |
 | `T` | Text |
 | `Delete` | Delete the selected annotation |
@@ -74,13 +75,23 @@ Open **Settings** in the top-right corner or right-click the tray icon and choos
 
 - **Capture shortcut** — While RCapture is running, the default `Win+Shift+S` opens RCapture instead of the Windows Snipping Tool. Choose another shortcut or exit RCapture to return it to Windows. Select **Use default** to restore the original shortcut. If a shortcut is unavailable, use `Ctrl+N` in the editor.
 - **Language** — Choose English (default) or 한국어.
-- **Open editor after capture** — On by default. Turn it off to copy the capture without opening the editor. Reopen the editor from the tray, or from the taskbar if the tray icon is off, to edit your latest capture.
-- **Start RCapture when I sign in** — Start in the tray at Windows sign-in, or minimized on the taskbar if the tray icon is off. This is off by default. If you move the executable, turn this option off and enable it again from the new location.
-- **Show icon in the system tray** — On by default. Turn it off to minimize to the taskbar and quit with **X**.
+- **Open editor after capture** — On by default. Turn it off to copy each capture and restore the editor to its previous state. A visible editor stays open without being brought to the foreground. A hidden or minimized editor returns to the same state.
+- **Start RCapture when I sign in** — Off by default. Turn it on to start with the editor hidden at Windows sign-in, even if the tray icon is off. If you move the executable, turn this option off and enable it again from the new location.
+- **Show icon in the system tray** — On by default. Right-click the icon for **New capture**, **Open editor**, **Settings**, and **Exit**.
 
-With the tray icon on, closing or minimizing the window keeps RCapture running with your edits intact. Click the tray icon to reopen the editor. Right-click and choose **New capture** to open the capture toolbar or **Exit** to quit.
+### Hide and reopen the editor
+
+Click **X** to hide the editor and keep RCapture running, even if the tray icon is off. Minimizing hides the editor when the tray icon is on. With the tray icon off, minimizing keeps the editor on the taskbar.
+
+For background captures with no tray icon or taskbar button, turn off **Open editor after capture** and **Show icon in the system tray**. Hide the editor with **X** or leave it hidden after starting at sign-in.
+
+To reopen a hidden editor, press your capture shortcut, then press `E` or click **Open editor**. You can also run `RCapture.exe` again or left-click the tray icon if it is visible.
 
 If an elevated window such as Task Manager has focus, Windows may handle `Win+Shift+S` itself. Choose an available shortcut such as `Ctrl+Shift+1` in **Settings**, or use **New capture** from the tray.
+
+### Exit and remove RCapture
+
+To quit, click **Exit RCapture** in **Settings** or choose **Exit** from the tray menu.
 
 To remove RCapture, turn off **Start RCapture when I sign in** in **Settings** and click **Save**. Quit RCapture, then delete `RCapture.exe`.
 
@@ -106,7 +117,3 @@ cargo build --release --locked
 ```
 
 Run the tests with `cargo test --locked`. RCapture uses GDI for screen capture, Direct2D and DirectWrite for annotations, and Windows Imaging Component for PNG export.
-
-### Automated builds and releases
-
-[GitHub Actions](https://github.com/Ahsrada/rcapture/actions/workflows/windows.yml) tests and builds the Windows x64 executable on pull requests, pushes to `main`, and manual runs. To publish a release, commit the new version in `Cargo.toml` and `Cargo.lock`, then push a matching tag such as `v0.2.1`. Only a new version tag publishes the verified executable and its SHA-256 checksum.

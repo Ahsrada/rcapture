@@ -37,7 +37,9 @@ const SHORTCUT_LABEL: i32 = 15;
 const LANGUAGE_LABEL: i32 = 16;
 const SHOW_TRAY: i32 = 17;
 const OPEN_AFTER_CAPTURE: i32 = 18;
+const EXIT: i32 = 19;
 const FIRST_MOD: i32 = 20;
+const BACKGROUND_HINT: i32 = 24;
 
 // An empty Win32 dialog template has three zero words for menu, class and title.
 #[repr(C, align(4))]
@@ -79,6 +81,9 @@ pub fn show(app: &mut App, action: Action) -> Result<()> {
         if result <= 0 {
             return Err(Error::from_thread());
         }
+        if result == EXIT as isize {
+            dialog.app.borrow_mut().quit()?;
+        }
     }
     Ok(())
 }
@@ -109,6 +114,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             1 if state.help => EndDialog(hwnd, IDOK.0 as isize),
             1 => state.save(hwnd),
             2 => EndDialog(hwnd, IDCANCEL.0 as isize),
+            EXIT if !state.help => EndDialog(hwnd, EXIT as isize),
             RESET => set_hotkey(hwnd, Hotkey::default()),
             LANGUAGE if notification == CBN_SELCHANGE => translate(hwnd, language(hwnd)),
             KEY if notification == CBN_SELCHANGE => update_preview(hwnd),
@@ -132,7 +138,7 @@ impl Dialog<'_> {
             let mut client = RECT::default();
             GetWindowRect(hwnd, &mut outer)?;
             GetClientRect(hwnd, &mut client)?;
-            let (w, h) = if self.help { (650, 442) } else { (468, 365) };
+            let (w, h) = if self.help { (650, 442) } else { (468, 385) };
             let width = px(w) + outer.right - outer.left - client.right;
             let height = px(h) + outer.bottom - outer.top - client.bottom;
             SetWindowPos(
@@ -228,6 +234,7 @@ impl Dialog<'_> {
                             "제목 표시줄·테두리",
                         ),
                         ("Shift+Enter", "All monitors", "모든 모니터"),
+                        ("E", "Open editor", "편집기 열기"),
                         (
                             lang.t("Esc / Right-click", "Esc / 우클릭"),
                             "Cancel",
@@ -236,10 +243,10 @@ impl Dialog<'_> {
                     ],
                 )?;
 
-                heading(24, 248, lang.t("Editor view", "편집기 보기"))?;
+                heading(24, 269, lang.t("Editor view", "편집기 보기"))?;
                 rows(
                     24,
-                    272,
+                    293,
                     &[
                         ("+  /  −", "Zoom in / out", "확대 / 축소"),
                         ("1", "Actual size", "원본 크기"),
@@ -361,19 +368,35 @@ impl Dialog<'_> {
                 usize::from(current.lang == Language::Korean),
             );
             for (id, y, enabled) in [
-                (OPEN_AFTER_CAPTURE, 194, current.open_after_capture),
-                (STARTUP, 230, current.startup),
-                (SHOW_TRAY, 266, current.show_tray),
+                (OPEN_AFTER_CAPTURE, 178, current.open_after_capture),
+                (STARTUP, 206, current.startup),
+                (SHOW_TRAY, 234, current.show_tray),
             ] {
                 control(id, w!("BUTTON"), "", checkbox, [24, y, 420, 26], false)?;
                 set_checked(hwnd, id, enabled)?;
             }
             control(
+                BACKGROUND_HINT,
+                w!("STATIC"),
+                "",
+                label,
+                [24, 262, 420, 65],
+                false,
+            )?;
+            control(
+                EXIT,
+                w!("BUTTON"),
+                "",
+                WS_TABSTOP,
+                [24, 329, 128, 35],
+                false,
+            )?;
+            control(
                 IDCANCEL.0,
                 w!("BUTTON"),
                 "",
                 WS_TABSTOP,
-                [234, 309, 100, 35],
+                [234, 329, 100, 35],
                 false,
             )?;
             control(
@@ -381,7 +404,7 @@ impl Dialog<'_> {
                 w!("BUTTON"),
                 "",
                 WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                [344, 309, 100, 35],
+                [344, 329, 100, 35],
                 false,
             )?;
             SendMessageW(hwnd, DM_SETDEFID, Some(WPARAM(IDOK.0 as usize)), None);
@@ -443,6 +466,12 @@ fn translate(hwnd: HWND, lang: Language) -> Result<()> {
                 "Show icon in the system tray",
                 "시스템 트레이에 아이콘 표시",
             ),
+            (
+                BACKGROUND_HINT,
+                "Closing the editor keeps RCapture running.\r\nTo reopen it, press the capture shortcut, then E.\r\nYou can also run RCapture.exe again.",
+                "창을 닫아도 RCapture는 계속 실행됩니다.\r\n캡처 단축키를 누른 뒤 E를 누르면 편집기가 열립니다.\r\nRCapture.exe를 다시 실행해도 됩니다.",
+            ),
+            (EXIT, "Exit RCapture", "RCapture 종료"),
             (IDCANCEL.0, "Cancel", "취소"),
             (IDOK.0, "Save", "저장"),
         ] {

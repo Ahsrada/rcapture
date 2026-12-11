@@ -20,6 +20,12 @@ pub enum Mode {
     Screen,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Mode(Mode),
+    OpenEditor,
+}
+
 impl Mode {
     pub fn key(key: VIRTUAL_KEY) -> Option<Self> {
         match key {
@@ -34,9 +40,8 @@ impl Mode {
 pub struct Capture {
     pub screen: Bitmap,
     pub guide: ui::CaptureGuide,
-    pub restore: SHOW_WINDOW_CMD,
     pub mode: Mode,
-    pub hover: Option<Mode>,
+    pub hover: Option<Button>,
     pub region: Option<RECT>,
     pub origin: Option<POINT>,
     pub cursor: POINT,
@@ -47,7 +52,6 @@ impl Capture {
     pub fn new(
         (screen, x, y): (Bitmap, i32, i32),
         pointer: POINT,
-        restore: SHOW_WINDOW_CMD,
         editor: HWND,
         overlay: HWND,
     ) -> Self {
@@ -67,7 +71,6 @@ impl Capture {
         Self {
             screen,
             guide,
-            restore,
             windows,
             cursor,
             mode: Mode::Area,
@@ -119,7 +122,7 @@ impl Capture {
     // must never commit the newly highlighted window or display on button-up.
     pub fn down(&mut self, p: POINT, shift: bool) -> bool {
         self.update(p, shift);
-        if let Some(mode) = self.hover {
+        if let Some(Button::Mode(mode)) = self.hover {
             self.set_mode(mode, shift);
             return false;
         }
@@ -245,7 +248,6 @@ mod tests {
         Capture {
             screen,
             guide: ui::CaptureGuide::from_monitor(monitor, POINT::default(), bounds, 96).unwrap(),
-            restore: SW_HIDE,
             mode: Mode::Area,
             hover: None,
             region: None,
@@ -258,7 +260,7 @@ mod tests {
     #[test]
     fn toolbar_click_switches_mode_without_starting_a_capture() {
         let mut c = example();
-        for (x, mode) in [(380, Mode::Window), (530, Mode::Screen), (253, Mode::Area)] {
+        for (x, mode) in [(300, Mode::Window), (430, Mode::Screen), (204, Mode::Area)] {
             assert!(!c.down(POINT { x, y: 55 }, false));
             assert_eq!(c.mode, mode);
             assert!(c.origin.is_none());
@@ -268,6 +270,19 @@ mod tests {
         c.update(POINT { x: 1039, y: 499 }, false);
         let r = c.region.unwrap();
         assert_eq!((r.width(), r.height()), (340, 120));
+    }
+
+    #[test]
+    fn open_editor_is_a_command_and_never_selects_a_region() {
+        let mut c = example();
+        let p = POINT { x: 578, y: 55 };
+        for mode in [Mode::Area, Mode::Window, Mode::Screen] {
+            c.set_mode(mode, false);
+            assert!(!c.down(p, false));
+            assert_eq!(c.hover, Some(Button::OpenEditor));
+            assert_eq!(c.mode, mode);
+            assert!(c.origin.is_none());
+        }
     }
 
     #[test]
