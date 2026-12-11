@@ -22,7 +22,8 @@ const PREFERENCES_KEY: PCWSTR = w!(r"Software\RCapture");
 const PREFERENCES_VALUE: PCWSTR = w!("Preferences");
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE: PCWSTR = w!("RCapture");
-const PREFERENCES_SIZE: usize = 9;
+const LEGACY_PREFERENCES_SIZE: usize = 9;
+const PREFERENCES_SIZE: usize = LEGACY_PREFERENCES_SIZE + 1;
 const RUN_COMMAND_LIMIT: usize = 260;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,11 +42,23 @@ impl Language {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub lang: Language,
     pub hotkey: Hotkey,
     pub startup: bool,
+    pub show_tray: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            lang: Language::default(),
+            hotkey: Hotkey::default(),
+            startup: false,
+            show_tray: true,
+        }
+    }
 }
 
 impl Settings {
@@ -72,7 +85,11 @@ impl Settings {
             )
         };
         let mut settings = match status {
-            ERROR_SUCCESS if size == data.len() as u32 => Self::decode_preferences(data),
+            ERROR_SUCCESS
+                if matches!(size as usize, LEGACY_PREFERENCES_SIZE | PREFERENCES_SIZE) =>
+            {
+                Self::decode_preferences(data)
+            }
             ERROR_SUCCESS
             | ERROR_FILE_NOT_FOUND
             | ERROR_PATH_NOT_FOUND
@@ -101,7 +118,10 @@ impl Settings {
 
     fn save_to(self, previous: Self, preferences_key: PCWSTR, run_key: PCWSTR) -> Result<()> {
         let startup_changed = self.startup != previous.startup;
-        if self.lang == previous.lang && self.hotkey == previous.hotkey {
+        if self.lang == previous.lang
+            && self.hotkey == previous.hotkey
+            && self.show_tray == previous.show_tray
+        {
             if startup_changed {
                 set_startup(run_key, self.startup)?;
             }
@@ -133,12 +153,13 @@ impl Settings {
         Ok(())
     }
 
-    // Keep the language and the two little-endian hotkey fields in one registry value.
     fn encode_preferences(self) -> [u8; PREFERENCES_SIZE] {
         let mut data = [0; PREFERENCES_SIZE];
         data[0] = u8::from(self.lang == Language::Korean);
         data[1..5].copy_from_slice(&self.hotkey.modifiers.to_le_bytes());
         data[5..9].copy_from_slice(&self.hotkey.key.to_le_bytes());
+        // A legacy value leaves this byte at zero, so the icon stays visible.
+        data[9] = u8::from(!self.show_tray);
         data
     }
 
@@ -159,6 +180,7 @@ impl Settings {
                 Hotkey::default()
             },
             startup: false,
+            show_tray: data[9] != 1,
         }
     }
 }
@@ -297,15 +319,41 @@ mod tests {
 
         let defaults = Settings::load_from(preferences, run).unwrap();
         assert_eq!(defaults, Settings::default());
-        let chosen = Settings {
+        assert!(defaults.show_tray);
+        let legacy = Settings {
             lang: Language::Korean,
             hotkey: Hotkey {
                 modifiers: 2,
                 key: u32::from(b'K'),
             },
-            startup: true,
+            ..defaults
         };
-        chosen.save_to(defaults, preferences, run).unwrap();
+        let key = create_key(preferences, KEY_SET_VALUE).unwrap();
+        let legacy_data = [1, 2, 0, 0, 0, b'K', 0, 0, 0];
+        unsafe {
+            RegSetValueExW(
+                *key,
+                PREFERENCES_VALUE,
+                None,
+                REG_BINARY,
+                Some(&legacy_data),
+            )
+        }
+        .ok()
+        .unwrap();
+        assert_eq!(Settings::load_from(preferences, run).unwrap(), legacy);
+
+        let hidden = Settings {
+            show_tray: false,
+            ..legacy
+        };
+        hidden.save_to(legacy, preferences, run).unwrap();
+        assert_eq!(Settings::load_from(preferences, run).unwrap(), hidden);
+        let chosen = Settings {
+            startup: true,
+            ..hidden
+        };
+        chosen.save_to(hidden, preferences, run).unwrap();
         assert_eq!(Settings::load_from(preferences, run).unwrap(), chosen);
         let disabled = Settings {
             startup: false,

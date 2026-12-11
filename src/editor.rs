@@ -25,15 +25,28 @@ pub enum Tool {
     Text,
 }
 
+pub const TOOLS: [(Tool, u8, &str, &str); 6] = [
+    (Tool::Select, b'V', "Select", "선택"),
+    (Tool::Arrow, b'Q', "Arrow", "화살표"),
+    (Tool::Line, b'W', "Line", "직선"),
+    (Tool::Rect, b'E', "Box", "사각형"),
+    (Tool::Oval, b'R', "Oval", "타원"),
+    (Tool::Text, b'T', "Text", "텍스트"),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Capture,
     Settings,
+    Help,
     Copy,
     Save,
     Undo,
     Redo,
     Delete,
+    ZoomIn,
+    ZoomOut,
+    ActualSize,
     Tool(Tool),
     Color(u32),
     Width(u8),
@@ -77,6 +90,11 @@ pub struct Editor {
     renderer: Renderer,
     dirty: bool,
     drag: Option<Drag>,
+    zoom: u16,
+    focus: Point,
+    wheel_delta: i32,
+    pan: Option<(Point, bool)>,
+    space_down: bool,
 }
 
 impl Editor {
@@ -114,11 +132,18 @@ impl Editor {
             renderer: Renderer::new()?,
             dirty: false,
             drag: None,
+            zoom: 100,
+            focus: Point::default(),
+            wheel_delta: 0,
+            pan: None,
+            space_down: false,
         })
     }
 
     pub fn load(&mut self, base: Bitmap) {
         self.base = base;
+        self.space_down = false;
+        self.actual_size();
         self.output = Bitmap::default();
         self.doc = Document::default();
         self.dirty = false;
@@ -128,7 +153,103 @@ impl Editor {
     }
 
     pub fn dragging(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some() || self.pan.is_some()
+    }
+
+    pub fn layout(&self) -> Layout {
+        Layout::new(self.hwnd, &self.base, self.zoom, self.focus)
+    }
+
+    fn actual_size(&mut self) {
+        self.zoom = 100;
+        self.wheel_delta = 0;
+        self.focus = Point {
+            x: self.base.width as f32 / 2.,
+            y: self.base.height as f32 / 2.,
+        };
+        refresh(self.hwnd);
+    }
+
+    // Keep this image point under the cursor as the scale or cursor changes.
+    fn anchor(&mut self, source: Point, cursor: POINT, center: POINT) {
+        let scale = self.zoom as f32 / 100.;
+        self.focus = Point {
+            x: source.x + (center.x - cursor.x) as f32 / scale,
+            y: source.y + (center.y - cursor.y) as f32 / scale,
+        };
+        refresh(self.hwnd);
+    }
+
+    fn zoom_by(&mut self, steps: i32, cursor: Option<POINT>) {
+        const LEVELS: &[u16] = &[
+            5, 10, 15, 20, 25, 33, 50, 67, 75, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400,
+            500, 600, 800,
+        ];
+        let i = LEVELS.partition_point(|&z| z < self.zoom) as i32;
+        let next = LEVELS[(i + steps).clamp(0, LEVELS.len() as i32 - 1) as usize];
+        if self.zoom == next {
+            return;
+        }
+        let l = self.layout();
+        let p = cursor.filter(|&p| l.on_image(p)).unwrap_or(l.center());
+        self.zoom = next;
+        self.anchor(l.source(p), p, l.center());
+    }
+
+    pub fn wheel(&mut self, p: POINT, delta: i32) {
+        if self.dragging() || !self.layout().canvas.contains(p) {
+            return;
+        }
+        self.wheel_delta += delta;
+        let steps = self.wheel_delta / WHEEL_DELTA as i32;
+        self.wheel_delta %= WHEEL_DELTA as i32;
+        if steps != 0 {
+            self.zoom_by(steps, Some(p));
+        }
+    }
+
+    pub fn begin_pan(&mut self, p: POINT, middle: bool) {
+        let l = self.layout();
+        if !self.dragging() && l.canvas.contains(p) && l.can_pan() {
+            self.pan = Some((l.source(p), middle));
+            self.hover = None;
+            unsafe {
+                SetCapture(self.hwnd);
+            }
+            ui::cursor(IDC_SIZEALL);
+        }
+    }
+
+    fn space_pan(&self, l: &Layout, p: POINT) -> bool {
+        self.space_down && !self.editing_text() && l.canvas.contains(p) && l.can_pan()
+    }
+
+    pub fn modifier_changed(&mut self, key: VIRTUAL_KEY, down: bool) {
+        if key == VK_SPACE {
+            self.space_down = down;
+        }
+        if (key == VK_SPACE && !self.dragging()) || (key == VK_SHIFT && self.drag.is_some()) {
+            let mut p = POINT::default();
+            unsafe {
+                if GetCursorPos(&mut p).is_ok()
+                    && ScreenToClient(self.hwnd, &mut p).as_bool()
+                    && (self.dragging() || self.layout().client.contains(p))
+                {
+                    self.motion(p);
+                }
+            }
+        }
+    }
+
+    pub fn end_pan(&mut self, p: POINT, middle: bool) {
+        if self.pan.is_some_and(|(_, button)| button == middle) {
+            self.motion(p);
+            self.pan = None;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.motion(p);
+        }
     }
 
     pub fn image(&self) -> &Bitmap {
@@ -171,7 +292,7 @@ impl Editor {
         refresh(self.hwnd);
     }
 
-    fn notify(&mut self, message: &'static str) {
+    pub fn notify(&mut self, message: &'static str) {
         self.notice = message;
         unsafe {
             SetTimer(Some(self.hwnd), CLEAR_NOTICE, 1800, None);
@@ -216,7 +337,15 @@ impl Editor {
             return Ok(());
         }
         match action {
-            Action::Capture | Action::Settings => unreachable!(),
+            Action::Capture | Action::Settings | Action::Help => unreachable!(),
+            Action::ZoomIn | Action::ZoomOut | Action::ActualSize => {
+                if action == Action::ActualSize {
+                    self.actual_size();
+                } else {
+                    self.zoom_by(if action == Action::ZoomIn { 1 } else { -1 }, None);
+                }
+                return Ok(());
+            }
             Action::Copy => {
                 self.render()?;
                 self.image().copy(self.hwnd)?;
@@ -270,6 +399,15 @@ impl Editor {
     }
 
     pub fn key(&mut self, key: usize) -> Option<Action> {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        self.shortcut(key, ctrl, shift)
+    }
+
+    fn shortcut(&mut self, key: usize, ctrl: bool, shift: bool) -> Option<Action> {
+        if self.editing_text() {
+            return None;
+        }
         if key == VK_ESCAPE.0 as usize {
             self.cancel_drag();
             self.doc.selected = None;
@@ -280,28 +418,33 @@ impl Editor {
         if self.dragging() {
             return None;
         }
-        if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
+        match VIRTUAL_KEY(key as u16) {
+            VK_OEM_PLUS | VK_ADD => return Some(Action::ZoomIn),
+            VK_OEM_MINUS | VK_SUBTRACT => return Some(Action::ZoomOut),
+            VK_1 | VK_NUMPAD1 if !ctrl => return Some(Action::ActualSize),
+            VK_F1 if !ctrl => return Some(Action::Help),
+            VK_OEM_2 if shift && !ctrl => return Some(Action::Help),
+            _ => {}
+        }
+        if ctrl {
             return match key as u8 {
                 key if key == VK_OEM_COMMA.0 as u8 => Some(Action::Settings),
                 b'N' => Some(Action::Capture),
                 b'C' => Some(Action::Copy),
                 b'S' => Some(Action::Save),
-                b'Z' if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 => Some(Action::Redo),
+                b'Z' if shift => Some(Action::Redo),
                 b'Z' => Some(Action::Undo),
                 b'Y' => Some(Action::Redo),
                 _ => None,
             };
         }
-        match key as u8 {
-            b'V' => Some(Action::Tool(Tool::Select)),
-            b'A' => Some(Action::Tool(Tool::Arrow)),
-            b'L' => Some(Action::Tool(Tool::Line)),
-            b'R' => Some(Action::Tool(Tool::Rect)),
-            b'O' => Some(Action::Tool(Tool::Oval)),
-            b'T' => Some(Action::Tool(Tool::Text)),
-            0x2e => Some(Action::Delete),
-            _ => None,
+        if key == VK_DELETE.0 as usize {
+            return Some(Action::Delete);
         }
+        TOOLS
+            .iter()
+            .find(|(_, k, _, _)| usize::from(*k) == key)
+            .map(|&(tool, ..)| Action::Tool(tool))
     }
 
     fn begin_text(&mut self, a: Point, index: Option<usize>) -> Result<()> {
@@ -334,7 +477,7 @@ impl Editor {
         if !self.editing_text() {
             return Ok(());
         }
-        let l = Layout::new(self.hwnd, &self.base);
+        let l = self.layout();
         let field = l.text_field().inset(l.px(8));
         unsafe {
             let font = ui::font(l.px(16), false);
@@ -414,14 +557,18 @@ impl Editor {
         if self.dragging() {
             return Ok(None);
         }
-        let l = Layout::new(self.hwnd, &self.base);
+        let l = self.layout();
+        if self.space_pan(&l, p) {
+            self.begin_pan(p, false);
+            return Ok(None);
+        }
         let had_text = self.editing_text();
         let button = l.action(p, had_text);
         if matches!(button, Some(Action::FinishText(_))) {
             return Ok(button);
         }
         self.finish_text(true)?;
-        if button.is_some() || !l.image.contains(p) {
+        if button.is_some() || !l.on_image(p) {
             return Ok(button);
         }
         let a = l.source(p);
@@ -462,7 +609,10 @@ impl Editor {
         } else {
             mode = Motion::Draw;
             let kind = match self.tool {
-                Tool::Select => return Ok(None),
+                Tool::Select => {
+                    self.begin_pan(p, false);
+                    return Ok(None);
+                }
                 Tool::Text => {
                     self.begin_text(a, None)?;
                     return Ok(None);
@@ -493,16 +643,21 @@ impl Editor {
     }
 
     pub fn motion(&mut self, p: POINT) {
-        let l = Layout::new(self.hwnd, &self.base);
+        let l = self.layout();
+        if let Some((source, _)) = self.pan {
+            ui::cursor(IDC_SIZEALL);
+            self.anchor(source, p, l.center());
+            return;
+        }
         let Some(d) = &mut self.drag else {
             let hover = l.action(p, self.editing_text());
             if self.hover != hover {
                 self.hover = hover;
                 refresh(self.hwnd);
             }
-            let cursor = if hover.is_some() {
+            let cursor = if hover.is_some() || self.space_pan(&l, p) {
                 IDC_HAND
-            } else if !l.image.contains(p) {
+            } else if !l.on_image(p) {
                 IDC_ARROW
             } else if self
                 .doc
@@ -512,6 +667,7 @@ impl Editor {
                 IDC_SIZEALL
             } else {
                 match self.tool {
+                    Tool::Select if l.can_pan() => IDC_SIZEALL,
                     Tool::Select => IDC_ARROW,
                     Tool::Text => IDC_IBEAM,
                     _ => IDC_CROSS,
@@ -520,7 +676,18 @@ impl Editor {
             ui::cursor(cursor);
             return;
         };
-        let end = l.source(p);
+        let (min, max) = l.visible_bounds();
+        let mut end = l.source(p);
+        end.x = end.x.clamp(min.x, max.x);
+        end.y = end.y.clamp(min.y, max.y);
+        if !matches!(d.mode, Motion::Move) && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 {
+            let fixed = if matches!(d.mode, Motion::Start) {
+                d.original.b
+            } else {
+                d.original.a
+            };
+            end = d.original.kind.constrained(fixed, end, min, max);
+        }
         let dx = end.x - d.start.x;
         let dy = end.y - d.start.y;
         if !d.changed {
@@ -547,7 +714,9 @@ impl Editor {
     }
 
     pub fn up(&mut self, p: POINT) {
-        if self.dragging() {
+        if self.pan.is_some() {
+            self.end_pan(p, false);
+        } else if self.drag.is_some() {
             self.motion(p);
             if let Some(d) = self.drag.take().filter(|d| d.changed) {
                 let mut before = self.doc.marks.clone();
@@ -567,6 +736,12 @@ impl Editor {
     }
 
     pub fn cancel_drag(&mut self) {
+        self.space_down = false;
+        if self.pan.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         if let Some(d) = self.drag.take() {
             if d.changed {
                 if matches!(d.mode, Motion::Draw) {
@@ -584,8 +759,8 @@ impl Editor {
     }
 }
 
-#[test]
-fn text_preview_drag_edit_and_cancel() -> Result<()> {
+#[cfg(test)]
+fn with_editor(check: impl FnOnce(&mut Editor) -> Result<()>) -> Result<()> {
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
@@ -603,13 +778,181 @@ fn text_preview_drag_edit_and_cancel() -> Result<()> {
             None,
             None,
         )?;
-        let mut e = Editor::new(window)?;
+        let result = check(&mut Editor::new(window)?);
+        DestroyWindow(window)?;
+        CoUninitialize();
+        result
+    }
+}
+
+#[test]
+fn tools_and_help_use_shortcuts_only_outside_text_entry() -> Result<()> {
+    with_editor(|e| {
+        let tools = [
+            Tool::Select,
+            Tool::Arrow,
+            Tool::Line,
+            Tool::Rect,
+            Tool::Oval,
+            Tool::Text,
+        ];
+        for (key, tool) in b"VQWERT".iter().copied().zip(tools) {
+            let plain = MSG {
+                hwnd: e.hwnd,
+                wParam: WPARAM(key as usize),
+                ..Default::default()
+            };
+            let scan = unsafe { MapVirtualKeyW(key.into(), MAPVK_VK_TO_VSC) };
+            let ime = MSG {
+                wParam: WPARAM(VK_PROCESSKEY.0 as usize),
+                lParam: LPARAM((scan << 16) as isize),
+                ..plain
+            };
+            for msg in [plain, ime] {
+                assert!(
+                    e.shortcut(crate::editor_key(&msg), false, false) == Some(Action::Tool(tool))
+                );
+            }
+        }
+        let slash = VK_OEM_2.0 as usize;
+        assert!(e.shortcut(slash, false, false).is_none());
+        assert!(e.shortcut(slash, false, true) == Some(Action::Help));
+        assert!(e.shortcut(VK_F1.0 as usize, false, false) == Some(Action::Help));
+        e.begin_text(Point::default(), None)?;
+        for key in b"VQWERT1CSN" {
+            assert!(e.shortcut(*key as usize, false, false).is_none());
+            assert!(e.shortcut(*key as usize, true, false).is_none());
+        }
+        assert!(e.shortcut(slash, false, true).is_none());
+        assert!(e.shortcut(VK_F1.0 as usize, false, false).is_none());
+        e.finish_text(false)?;
+        assert!(e.shortcut(b'Q' as usize, false, false) == Some(Action::Tool(Tool::Arrow)));
+        Ok(())
+    })
+}
+
+#[test]
+fn space_pans_large_and_zoomed_images_and_shift_constrains_drawing() -> Result<()> {
+    with_editor(|e| unsafe {
+        let mut original = [0; 256];
+        GetKeyboardState(&mut original)?;
+        let start = POINT { x: 450, y: 290 };
+        let end = POINT { x: 485, y: 301 };
+        for (width, height) in [(1400, 900), (240, 120)] {
+            e.load(Bitmap {
+                width,
+                height,
+                ..Default::default()
+            });
+            if width == 240 {
+                e.act(Action::ZoomIn)?;
+            }
+            let before = e.layout().image;
+            e.modifier_changed(VK_SPACE, true);
+            e.motion(start);
+            assert_eq!(GetCursor(), LoadCursorW(None, IDC_HAND)?);
+            e.down(start, false)?;
+            assert_eq!(GetCursor(), LoadCursorW(None, IDC_SIZEALL)?);
+            e.up(end);
+            e.modifier_changed(VK_SPACE, false);
+            let after = e.layout().image;
+            assert_eq!((after.left - before.left, after.top - before.top), (35, 11));
+            assert!(e.doc.marks.is_empty() && !e.doc.modified());
+        }
+        SetKeyboardState(&[0; 256])?;
+        e.motion(start);
+        assert_eq!(GetCursor(), LoadCursorW(None, IDC_CROSS)?);
+        e.act(Action::Tool(Tool::Rect))?;
+        e.down(start, false)?;
+        e.motion(end);
+        let free = e.doc.marks[0].b;
+        let mut shifted = [0; 256];
+        shifted[VK_SHIFT.0 as usize] = 0x80;
+        SetKeyboardState(&shifted)?;
+        e.motion(end);
+        let square = &e.doc.marks[0];
+        assert!(((square.b.x - square.a.x) - (square.b.y - square.a.y)).abs() < 0.001);
+        SetKeyboardState(&[0; 256])?;
+        e.motion(end);
+        assert_eq!(e.doc.marks[0].b, free);
+        e.up(end);
+        SetKeyboardState(&original)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn zoom_and_pan_only_change_the_view() -> Result<()> {
+    with_editor(|e| {
+        e.load(Bitmap {
+            width: 1200,
+            height: 800,
+            pixels: [255; 4].repeat(1200 * 800),
+        });
+        let initial = e.layout();
+        assert_eq!((initial.image.width(), initial.image.height()), (1200, 800));
+        let cursor = POINT { x: 380, y: 225 };
+        let anchor = initial.source(cursor);
+        e.wheel(cursor, 60);
+        assert_eq!(e.zoom, 100);
+        e.wheel(cursor, 60);
+        assert!(e.zoom > 100);
+        let zoomed = e.layout();
+        assert_eq!(zoomed.screen(anchor), cursor);
+        let moved = POINT { x: 430, y: 245 };
+        e.begin_pan(cursor, true);
+        e.end_pan(moved, true);
+        assert_eq!(e.layout().screen(anchor), moved);
+        assert!(!e.doc.modified());
+        e.down(moved, false)?;
+        e.up(POINT { x: 515, y: 315 });
+        e.render()?;
+        assert_eq!(e.layout().screen(e.doc.marks[0].a), moved);
+        let edited = e.image().pixels.clone();
+        for (key, expected) in [(VK_OEM_MINUS, 100), (VK_ADD, 110), (VK_1, 100)] {
+            let action = e.key(key.0 as usize).unwrap();
+            e.act(action)?;
+            assert_eq!(e.zoom, expected);
+        }
+        assert_eq!(e.layout().image, initial.image);
+        let button = |x| POINT {
+            x: initial.px(x),
+            y: initial.client.bottom - initial.px(28),
+        };
+        for (x, expected) in [(104, 90), (148, 100), (192, 110)] {
+            let action = e.down(button(x), false)?.unwrap();
+            e.act(action)?;
+            assert_eq!(e.zoom, expected);
+        }
+        unsafe {
+            MoveWindow(e.hwnd, 0, 0, 740, 540, false)?;
+        }
+        assert_eq!(e.layout().image.width(), 1320);
+        e.wheel(cursor, -240);
+        assert_eq!(e.zoom, 90);
+        e.render()?;
+        assert_eq!(e.image().pixels, edited);
+        e.act(Action::Undo)?;
+        assert!(e.doc.marks.is_empty());
+        e.load(Bitmap {
+            width: 1000,
+            height: 700,
+            ..Default::default()
+        });
+        assert_eq!(e.layout().image.width(), 1000);
+        Ok(())
+    })
+}
+
+#[test]
+fn text_preview_drag_edit_and_cancel() -> Result<()> {
+    with_editor(|e| unsafe {
         e.load(Bitmap {
             width: 320,
             height: 180,
             pixels: [255; 4].repeat(320 * 180),
         });
-        let layout = Layout::new(window, &e.base);
+        let layout = e.layout();
         let at = |x, y| layout.screen(Point { x, y });
         e.act(Action::Tool(Tool::Text))?;
         e.down(at(20., 30.), false)?;
@@ -637,9 +980,6 @@ fn text_preview_drag_edit_and_cancel() -> Result<()> {
         assert!(matches!(&e.doc.marks[0].kind, Kind::Text(s) if s=="완료"));
         e.act(Action::Undo)?;
         assert!(matches!(&e.doc.marks[0].kind, Kind::Text(s) if s=="미리보기"));
-        DestroyWindow(window)?;
-        drop(e);
-        CoUninitialize();
-    }
-    Ok(())
+        Ok(())
+    })
 }

@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, SQRT_2};
 use std::mem;
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
     pub x: f32,
     pub y: f32,
@@ -15,6 +15,59 @@ pub enum Kind {
     Rectangle,
     Ellipse,
     Text(String),
+}
+
+impl Kind {
+    pub fn constrained(&self, origin: Point, cursor: Point, min: Point, max: Point) -> Point {
+        let dx = cursor.x - origin.x;
+        let dy = cursor.y - origin.y;
+        let width = dx.abs();
+        let height = dy.abs();
+        let direction = |delta: f32, start, upper| {
+            if delta < 0.0 || (delta == 0.0 && start == upper) {
+                -1.0
+            } else {
+                1.0
+            }
+        };
+        let x = direction(dx, origin.x, max.x);
+        let y = direction(dy, origin.y, max.y);
+        let (x, y, extent) = match self {
+            Kind::Rectangle | Kind::Ellipse => (x, y, width.max(height)),
+            Kind::Arrow | Kind::Line => {
+                // The octant boundary is halfway between an axis and a diagonal.
+                let boundary = SQRT_2 - 1.0;
+                let length = dx.hypot(dy);
+                if height <= width * boundary {
+                    (x, 0.0, length)
+                } else if width <= height * boundary {
+                    (0.0, y, length)
+                } else {
+                    (x, y, length * FRAC_1_SQRT_2)
+                }
+            }
+            Kind::Text(_) => return cursor,
+        };
+
+        // Shrink along the snapped direction so reaching an edge keeps the angle or ratio.
+        let mut near = 0.0_f32;
+        let mut far = f32::INFINITY;
+        for (start, direction, min, max) in
+            [(origin.x, x, min.x, max.x), (origin.y, y, min.y, max.y)]
+        {
+            if direction != 0.0 {
+                let from_min = (min - start) * direction;
+                let from_max = (max - start) * direction;
+                near = near.max(from_min.min(from_max));
+                far = far.min(from_min.max(from_max));
+            }
+        }
+        let extent = extent.max(near).min(far).max(0.0);
+        Point {
+            x: (origin.x + x * extent).clamp(min.x, max.x),
+            y: (origin.y + y * extent).clamp(min.y, max.y),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -189,6 +242,69 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn point(x: f32, y: f32) -> Point {
+        Point { x, y }
+    }
+
+    #[test]
+    fn rectangle_and_ellipse_use_the_larger_drag_dimension() {
+        let origin = point(40.0, 40.0);
+        let min = Point::default();
+        let max = point(100.0, 100.0);
+        for kind in [Kind::Rectangle, Kind::Ellipse] {
+            for (cursor, expected) in [
+                (point(50.0, 70.0), point(70.0, 70.0)),
+                (point(10.0, 30.0), point(10.0, 10.0)),
+                (point(50.0, 20.0), point(60.0, 20.0)),
+                (origin, origin),
+            ] {
+                assert_eq!(kind.constrained(origin, cursor, min, max), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn line_and_arrow_snap_to_axes_and_diagonals() {
+        let origin = Point::default();
+        let min = point(-100.0, -100.0);
+        let max = point(100.0, 100.0);
+        let diagonal = 5.0 * FRAC_1_SQRT_2;
+        for kind in [Kind::Line, Kind::Arrow] {
+            for (cursor, expected) in [
+                (point(40.0, 9.0), point(41.0, 0.0)),
+                (point(9.0, -40.0), point(0.0, -41.0)),
+                (point(-3.0, 4.0), point(-diagonal, diagonal)),
+                (origin, origin),
+            ] {
+                assert_eq!(kind.constrained(origin, cursor, min, max), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn constrained_endpoints_fit_the_visible_bounds() {
+        let min = Point::default();
+        let max = point(100.0, 100.0);
+        for kind in [Kind::Rectangle, Kind::Ellipse, Kind::Line, Kind::Arrow] {
+            assert_eq!(
+                kind.constrained(point(80.0, 50.0), point(97.0, 80.0), min, max),
+                point(100.0, 70.0)
+            );
+        }
+        assert_eq!(
+            Kind::Rectangle.constrained(max, point(90.0, 100.0), min, max),
+            point(90.0, 90.0)
+        );
+        assert_eq!(
+            Kind::Line.constrained(point(-40.0, 0.0), point(1.0, 20.0), min, max),
+            point(0.0, 40.0)
+        );
+        assert_eq!(
+            Kind::Line.constrained(point(0.0, -10.0), point(100.0, 0.0), min, max),
+            point(100.0, 0.0)
+        );
+    }
 
     #[test]
     fn deleting_a_selected_mark_can_be_undone_and_redone() {

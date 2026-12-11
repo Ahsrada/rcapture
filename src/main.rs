@@ -15,7 +15,12 @@ use windows::{
         Foundation::*,
         Graphics::{Dwm::DwmFlush, Gdi::*},
         System::{Com::*, LibraryLoader::GetModuleHandleW},
-        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::*,
+            Input::{Ime::ImmGetVirtualKey, KeyboardAndMouse::*},
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::{Error, HSTRING, Result, w},
 };
@@ -24,7 +29,7 @@ use bitmap::Bitmap;
 use editor::{Action, Editor};
 use settings::{Language, Settings};
 use shortcut::Shortcut;
-use ui::{Layout, RectExt};
+use ui::RectExt;
 
 const TRAY: u32 = WM_APP + 1;
 const SHOW_EDITOR: u32 = WM_APP + 2;
@@ -34,7 +39,7 @@ struct Capture {
     screen: Bitmap,
     origin: Option<POINT>,
     cursor: POINT,
-    restore: bool,
+    restore: SHOW_WINDOW_CMD,
 }
 
 struct App {
@@ -143,6 +148,7 @@ fn run() -> Result<()> {
             None,
         )?;
         let mut editor = Editor::new(window)?;
+        let input = editor.input;
         editor.lang = settings.lang;
         let shortcut = Shortcut::install(window, settings.hotkey, 1);
         let shortcut_label = shortcut.as_ref().map(|_| settings.hotkey.to_string());
@@ -156,7 +162,7 @@ fn run() -> Result<()> {
             ..Default::default()
         };
         set_tip(&mut tray, settings.lang, shortcut_label.as_deref());
-        let tray_active = Shell_NotifyIconW(NIM_ADD, &tray).as_bool();
+        let tray_active = settings.show_tray && Shell_NotifyIconW(NIM_ADD, &tray).as_bool();
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         APP.set(Some(App {
             window,
@@ -170,8 +176,10 @@ fn run() -> Result<()> {
             capture: None,
             editor,
         }));
-        if !start_hidden || !tray_active {
+        if !start_hidden || (settings.show_tray && !tray_active) {
             let _ = ShowWindow(window, SW_SHOW);
+        } else if !tray_active {
+            let _ = ShowWindow(window, SW_SHOWMINNOACTIVE);
         }
         let mut msg = MSG::default();
         loop {
@@ -180,51 +188,50 @@ fn run() -> Result<()> {
                 break;
             }
             if msg.message == WM_KEYDOWN
-                && APP.with_borrow_mut(|state| {
-                    let Some(app) = state else { return false };
-                    if msg.hwnd != app.editor.input {
-                        return false;
-                    }
-                    let key = msg.wParam.0;
-                    let command = GetKeyState(VK_CONTROL.0 as i32) < 0
-                        && (matches!(key as u8, b'S' | b'N') || key == VK_OEM_COMMA.0 as usize);
-                    if command || key == VK_RETURN.0 as usize || key == VK_ESCAPE.0 as usize {
-                        let result = app
-                            .editor
-                            .finish_text(key != VK_ESCAPE.0 as usize)
-                            .and_then(|()| {
-                                if !command {
-                                    Ok(())
-                                } else if key as u8 == b'N' {
-                                    app.start_capture()
-                                } else if key == VK_OEM_COMMA.0 as usize {
-                                    app.open_settings()
-                                } else {
-                                    app.editor.act(Action::Save)
-                                }
-                            });
-                        if let Err(e) = result {
-                            error_box(Some(window), e);
-                        }
-                        return true;
-                    }
-                    false
-                })
+                && msg.hwnd == input
+                && matches!(VIRTUAL_KEY(msg.wParam.0 as u16), VK_RETURN | VK_ESCAPE)
             {
+                APP.with_borrow_mut(|state| {
+                    if let Some(app) = state
+                        && let Err(e) = app.editor.finish_text(msg.wParam.0 == VK_RETURN.0 as usize)
+                    {
+                        error_box(Some(window), e);
+                    }
+                });
                 continue;
             }
-            let _ = TranslateMessage(&msg);
+            if msg.message == WM_KEYDOWN && msg.hwnd == window {
+                msg.wParam.0 = editor_key(&msg);
+            } else {
+                let _ = TranslateMessage(&msg);
+            }
             DispatchMessageW(&msg);
         }
         if let Some(app) = APP.take() {
             drop(app.shortcut);
-            let _ = Shell_NotifyIconW(NIM_DELETE, &app.tray);
+            if app.tray_active {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &app.tray);
+            }
             let _ = DestroyWindow(overlay);
             let _ = DestroyWindow(window);
             let _ = DestroyIcon(icon);
         }
     }
     Ok(())
+}
+
+// Only the canvas uses shortcuts. Leave the text field's IME messages intact.
+fn editor_key(msg: &MSG) -> usize {
+    if msg.wParam.0 != VK_PROCESSKEY.0 as usize {
+        return msg.wParam.0;
+    }
+    // ImmGetVirtualKey must run before TranslateMessage.
+    let key = unsafe { ImmGetVirtualKey(msg.hwnd) };
+    if key != 0 && key != u32::from(VK_PROCESSKEY.0) {
+        return key as usize;
+    }
+    let scan = ((msg.lParam.0 >> 16) & 0xff) as u32;
+    unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK) as usize }
 }
 
 fn overlay_title(lang: Language) -> &'static str {
@@ -271,34 +278,37 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 impl App {
-    fn open_settings(&mut self) -> Result<()> {
+    fn open_dialog(&mut self, action: Action) -> Result<()> {
         if self.capture.is_some() || self.editor.dragging() {
             return Ok(());
         }
         self.editor.finish_text(true)?;
-        dialog::show(self)?;
+        dialog::show(self, action)?;
+        if !self.tray_active && !unsafe { IsWindowVisible(self.window) }.as_bool() {
+            self.show();
+        }
         refresh(self.window);
         Ok(())
     }
 
     fn apply_settings(&mut self, next: Settings) -> Result<()> {
         // Register first so a conflict or a failed write leaves the old shortcut active.
-        let change = next.hotkey != self.settings.hotkey || self.shortcut.is_none();
-        let replacement = if change {
+        let change = next.hotkey != self.settings.hotkey;
+        let replacement = if change || self.shortcut.is_none() {
             let id = self.shortcut.as_ref().map_or(1, |current| 3 - current.id());
-            let new = Shortcut::install(self.window, next.hotkey, id).ok_or_else(|| {
-                Error::new(
-                    E_FAIL,
-                    next.lang.t(
-                        "This shortcut is unavailable. Choose a different combination.",
-                        "이 단축키는 사용할 수 없습니다. 다른 조합을 선택하세요.",
-                    ),
-                )
-            })?;
-            Some(new)
+            Shortcut::install(self.window, next.hotkey, id)
         } else {
             None
         };
+        if change && replacement.is_none() {
+            return Err(Error::new(
+                E_FAIL,
+                next.lang.t(
+                    "This shortcut is unavailable. Choose a different combination.",
+                    "이 단축키는 사용할 수 없습니다. 다른 조합을 선택하세요.",
+                ),
+            ));
+        }
         next.save(self.settings)?;
         if let Some(new) = replacement {
             self.shortcut = Some(new);
@@ -310,7 +320,14 @@ impl App {
         set_tip(&mut self.tray, next.lang, self.shortcut_label.as_deref());
         unsafe {
             let _ = SetWindowTextW(self.overlay, &HSTRING::from(overlay_title(next.lang)));
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.tray);
+            if next.show_tray {
+                self.tray_active = (self.tray_active
+                    && Shell_NotifyIconW(NIM_MODIFY, &self.tray).as_bool())
+                    || Shell_NotifyIconW(NIM_ADD, &self.tray).as_bool();
+            } else if self.tray_active {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray);
+                self.tray_active = false;
+            }
         }
         Ok(())
     }
@@ -342,7 +359,13 @@ impl App {
             return Ok(());
         }
         unsafe {
-            let restore = IsWindowVisible(self.window).as_bool();
+            let restore = if !IsWindowVisible(self.window).as_bool() {
+                SW_HIDE
+            } else if IsIconic(self.window).as_bool() {
+                SW_SHOWMINNOACTIVE
+            } else {
+                SW_SHOW
+            };
             let _ = ShowWindow(self.window, SW_HIDE);
             let _ = DwmFlush();
             let result = (|| {
@@ -382,8 +405,19 @@ impl App {
                 r.width() as _,
                 r.height() as _,
             ));
+            drop(capture.screen);
             self.show();
-        } else if capture.restore {
+            if self.editor.act(Action::Copy).is_err() {
+                self.editor.notify(self.settings.lang.t(
+                    "Copy failed. Press Ctrl+C to retry.",
+                    "복사 실패 · Ctrl+C로 다시 시도하세요",
+                ));
+            }
+        } else if capture.restore == SW_SHOWMINNOACTIVE {
+            unsafe {
+                let _ = ShowWindow(self.window, SW_SHOWMINNOACTIVE);
+            }
+        } else if capture.restore == SW_SHOW || !self.tray_active {
             self.show();
         }
     }
@@ -431,7 +465,7 @@ impl App {
                 1 => self.start_capture()?,
                 2 => self.show(),
                 3 => self.quit()?,
-                4 => self.open_settings()?,
+                4 => self.open_dialog(Action::Settings)?,
                 _ => {}
             }
         }
@@ -490,7 +524,7 @@ impl App {
         let e = &mut self.editor;
         let action = match msg {
             WM_PAINT => {
-                let layout = Layout::new(hwnd, &e.base);
+                let layout = e.layout();
                 let image_ok = e.render();
                 ui::paint(hwnd, |dc, _| {
                     ui::editor(
@@ -547,6 +581,21 @@ impl App {
                 None
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => e.down(p, msg == WM_LBUTTONDBLCLK)?,
+            WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+                e.begin_pan(p, true);
+                None
+            }
+            WM_MBUTTONUP => {
+                e.end_pan(p, true);
+                None
+            }
+            WM_MOUSEWHEEL => {
+                let mut at = p;
+                if unsafe { ScreenToClient(hwnd, &mut at) }.as_bool() {
+                    e.wheel(at, (wp.0 >> 16) as i16 as i32);
+                }
+                None
+            }
             WM_MOUSEMOVE => {
                 e.motion(p);
                 None
@@ -559,7 +608,17 @@ impl App {
                 e.cancel_drag();
                 None
             }
+            WM_KEYDOWN | WM_KEYUP if matches!(VIRTUAL_KEY(wp.0 as u16), VK_SPACE | VK_SHIFT) => {
+                if msg == WM_KEYUP || lp.0 & (1 << 30) == 0 {
+                    e.modifier_changed(VIRTUAL_KEY(wp.0 as u16), msg == WM_KEYDOWN);
+                }
+                None
+            }
             WM_KEYDOWN => e.key(wp.0),
+            WM_KILLFOCUS => {
+                e.cancel_drag();
+                None
+            }
             WM_CLOSE if self.tray_active => {
                 e.cancel_drag();
                 unsafe {
@@ -583,7 +642,15 @@ impl App {
                     .as_ref()
                     .is_some_and(|s| wp.0 == s.id() as usize) =>
             {
-                Some(Action::Capture)
+                let key = self.settings.hotkey;
+                let focused = unsafe { GetForegroundWindow() } == self.window;
+                if focused && e.editing_text() {
+                    None
+                } else if focused && key.modifiers == 0 && key.key == u32::from(VK_F1.0) {
+                    Some(Action::Help)
+                } else {
+                    Some(Action::Capture)
+                }
             }
             WM_TIMER if wp.0 == CLEAR_NOTICE => {
                 unsafe {
@@ -593,15 +660,15 @@ impl App {
                 refresh(hwnd);
                 None
             }
-            TRAY => {
+            TRAY if self.tray_active => {
                 match lp.0 as u32 {
-                    WM_LBUTTONUP => self.start_capture()?,
+                    WM_LBUTTONUP if self.capture.is_none() => self.show(),
                     WM_RBUTTONUP => self.tray_menu()?,
                     _ => {}
                 }
                 None
             }
-            _ if msg == self.taskbar_created && msg != 0 => {
+            _ if self.settings.show_tray && msg == self.taskbar_created && msg != 0 => {
                 self.tray_active = unsafe { Shell_NotifyIconW(NIM_ADD, &self.tray).as_bool() };
                 if !self.tray_active && self.capture.is_none() {
                     self.show();
@@ -613,7 +680,7 @@ impl App {
         if let Some(action) = action {
             match action {
                 Action::Capture => self.start_capture()?,
-                Action::Settings => self.open_settings()?,
+                Action::Settings | Action::Help => self.open_dialog(action)?,
                 _ => self.editor.act(action)?,
             }
         }
@@ -646,7 +713,7 @@ fn reverse_drag_includes_both_screen_edges() {
         },
         origin: Some(POINT { x: 119, y: 79 }),
         cursor: POINT { x: -1, y: 0 },
-        restore: false,
+        restore: SW_HIDE,
     };
     let region = capture.region().unwrap();
     assert_eq!(

@@ -1,6 +1,6 @@
 use crate::{
     Bitmap, Capture,
-    editor::{Action, Editor, Tool},
+    editor::{Action, Editor, TOOLS, Tool},
     model::{Kind, Point},
     settings::Language,
 };
@@ -21,14 +21,6 @@ const WHITE: u32 = 0xffffff;
 const ACCENT: u32 = 0xe34239;
 const TINT: u32 = 0xffedea;
 pub const COLORS: [u32; 6] = [0xf43e42, 0xff9c16, 0x0ba875, 0x2276ee, 0x9350e8, 0x202631];
-const TOOLS: [(Tool, &str, &str); 6] = [
-    (Tool::Select, "Select", "선택"),
-    (Tool::Arrow, "Arrow", "화살표"),
-    (Tool::Line, "Line", "직선"),
-    (Tool::Rect, "Box", "사각형"),
-    (Tool::Oval, "Oval", "타원"),
-    (Tool::Text, "Text", "텍스트"),
-];
 
 pub trait RectExt {
     fn width(&self) -> i32;
@@ -66,12 +58,13 @@ fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
 
 pub struct Layout {
     pub client: RECT,
+    pub canvas: RECT,
     pub image: RECT,
     pub scale: f32,
     dpi: f32,
 }
 impl Layout {
-    pub fn new(hwnd: HWND, b: &Bitmap) -> Self {
+    pub fn new(hwnd: HWND, b: &Bitmap, zoom: u16, focus: Point) -> Self {
         let mut client = RECT::default();
         let dpi = unsafe {
             let _ = GetClientRect(hwnd, &mut client);
@@ -79,21 +72,34 @@ impl Layout {
         };
         let mut l = Self {
             client,
+            canvas: RECT::default(),
             image: RECT::default(),
-            scale: 1.,
+            scale: zoom as f32 / 100.,
             dpi,
         };
         if b.width > 0 {
-            let w = (client.width() - l.px(120)).max(1);
-            let h = (client.height() - l.px(166)).max(1);
-            l.scale = (w as f32 / b.width as f32)
-                .min(h as f32 / b.height as f32)
-                .min(1.);
+            let left = l.px(76) + 1;
+            let top = l.px(62) + 1;
+            l.canvas = RECT {
+                left,
+                top,
+                right: client.right.max(left),
+                bottom: (client.bottom - l.px(56)).max(top),
+            };
             let width = (b.width as f32 * l.scale).round().max(1.) as i32;
             let height = (b.height as f32 * l.scale).round().max(1.) as i32;
+            let origin = |start: i32, end: i32, size: i32, at: f32| {
+                if size <= end - start && zoom <= 100 {
+                    start + (end - start - size) / 2
+                } else {
+                    let far = end - size;
+                    ((start + end) / 2 - (at * l.scale).round() as i32)
+                        .clamp(start.min(far), start.max(far))
+                }
+            };
             l.image = rect(
-                (client.width() + l.px(76) - width) / 2,
-                (client.height() + l.px(6) - height) / 2,
+                origin(l.canvas.left, l.canvas.right, width, focus.x),
+                origin(l.canvas.top, l.canvas.bottom, height, focus.y),
                 width,
                 height,
             );
@@ -104,6 +110,20 @@ impl Layout {
     pub fn px(&self, v: i32) -> i32 {
         (v as f32 * self.dpi).round() as i32
     }
+    pub fn center(&self) -> POINT {
+        POINT {
+            x: (self.canvas.left + self.canvas.right) / 2,
+            y: (self.canvas.top + self.canvas.bottom) / 2,
+        }
+    }
+    pub fn on_image(&self, p: POINT) -> bool {
+        self.canvas.contains(p) && self.image.contains(p)
+    }
+    pub fn can_pan(&self) -> bool {
+        self.scale > 1.
+            || self.image.width() > self.canvas.width()
+            || self.image.height() > self.canvas.height()
+    }
     pub fn screen(&self, p: Point) -> POINT {
         POINT {
             x: self.image.left + (p.x * self.scale).round() as i32,
@@ -112,9 +132,21 @@ impl Layout {
     }
     pub fn source(&self, p: POINT) -> Point {
         Point {
-            x: (p.x.clamp(self.image.left, self.image.right) - self.image.left) as f32 / self.scale,
-            y: (p.y.clamp(self.image.top, self.image.bottom) - self.image.top) as f32 / self.scale,
+            x: (p.x - self.image.left) as f32 / self.scale,
+            y: (p.y - self.image.top) as f32 / self.scale,
         }
+    }
+    pub fn visible_bounds(&self) -> (Point, Point) {
+        (
+            self.source(POINT {
+                x: self.canvas.left.max(self.image.left),
+                y: self.canvas.top.max(self.image.top),
+            }),
+            self.source(POINT {
+                x: self.canvas.right.min(self.image.right),
+                y: self.canvas.bottom.min(self.image.bottom),
+            }),
+        )
     }
 
     pub fn text_field(&self) -> RECT {
@@ -131,6 +163,7 @@ impl Layout {
         let (w, h) = (self.client.width(), self.client.height());
         button(Action::Settings, rect(w - s(94), s(12), s(76), s(38)));
         if self.image.width() == 0 {
+            button(Action::Help, rect(w - s(142), s(12), s(38), s(38)));
             button(
                 Action::Capture,
                 rect(w / 2 - s(104), h / 2 + s(48), s(208), s(48)),
@@ -147,7 +180,7 @@ impl Layout {
         ] {
             button(action, rect(w - s(x), s(12), s(width), s(38)));
         }
-        for (i, (tool, _, _)) in TOOLS.iter().enumerate() {
+        for (i, (tool, ..)) in TOOLS.iter().enumerate() {
             button(
                 Action::Tool(*tool),
                 rect(s(9), s(72 + i as i32 * 59), s(58), s(54)),
@@ -164,7 +197,14 @@ impl Layout {
             );
             return;
         }
-        let start = (w + s(76)) / 2 - s(177);
+        for (action, x, width) in [
+            (Action::ZoomOut, 88, 32),
+            (Action::ActualSize, 120, 56),
+            (Action::ZoomIn, 176, 32),
+        ] {
+            button(action, rect(s(x), h - s(45), s(width), s(34)));
+        }
+        let start = ((w + s(76)) / 2 - s(177)).max(s(218));
         for (i, color) in COLORS.iter().enumerate() {
             button(
                 Action::Color(*color),
@@ -338,12 +378,28 @@ fn label(dc: HDC, mut r: RECT, text: &str, size: i32, color: u32, bold: bool) {
     }
 }
 
-fn image(dc: HDC, r: RECT, b: &Bitmap) {
+fn image(dc: HDC, r: RECT, b: &Bitmap, clip: RECT) {
+    // Very wide zoomed destinations can exceed GDI's coordinate limits.
+    // Only stretch the source pixels that intersect the canvas.
+    let visible = |origin: i32, length: i32, pixels: u32, start: i32, end: i32| {
+        let scale = length as f64 / pixels as f64;
+        let first = ((start - origin).max(0) as f64 / scale).floor() as i32;
+        let last = (((end - origin) as f64 / scale).ceil() as i32).min(pixels as i32);
+        let offset = (first as f64 * scale).round() as i32;
+        let extent = (last as f64 * scale).round() as i32 - offset;
+        (origin + offset, extent, first, last - first)
+    };
+    let (x, width, sx, sw) = visible(r.left, r.width(), b.width, clip.left, clip.right);
+    let (y, height, sy, sh) = visible(r.top, r.height(), b.height, clip.top, clip.bottom);
+    if sw <= 0 || sh <= 0 {
+        return;
+    }
+    let rows = &b.pixels[sy as usize * b.width as usize * 4..];
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: b.width as i32,
-            biHeight: -(b.height as i32),
+            biHeight: -sh,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -352,21 +408,23 @@ fn image(dc: HDC, r: RECT, b: &Bitmap) {
         ..Default::default()
     };
     unsafe {
-        if r.width() != b.width as i32 {
+        if r.width() < b.width as i32 || r.height() < b.height as i32 {
             SetStretchBltMode(dc, HALFTONE);
             let _ = SetBrushOrgEx(dc, 0, 0, None);
+        } else {
+            SetStretchBltMode(dc, COLORONCOLOR);
         }
         StretchDIBits(
             dc,
-            r.left,
-            r.top,
-            r.width(),
-            r.height(),
+            x,
+            y,
+            width,
+            height,
+            sx,
             0,
-            0,
-            b.width as i32,
-            b.height as i32,
-            Some(b.pixels.as_ptr().cast()),
+            sw,
+            sh,
+            Some(rows.as_ptr().cast()),
             &info,
             DIB_RGB_COLORS,
             SRCCOPY,
@@ -374,10 +432,34 @@ fn image(dc: HDC, r: RECT, b: &Bitmap) {
     }
 }
 
+#[test]
+fn large_zoom_draws_the_visible_source_rows_and_columns() {
+    let mut bitmap = Bitmap {
+        width: 5120,
+        height: 12,
+        pixels: [0, 0, 0, 255].repeat(5120 * 12),
+    };
+    let i = (2 * 5120 + 2001) * 4;
+    bitmap.pixels[i..i + 3].copy_from_slice(&[0x11, 0x33, 0x77]);
+    unsafe {
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let buffer = Owned::new(CreateCompatibleBitmap(screen, 32, 32));
+        ReleaseDC(None, screen);
+        let old = SelectObject(dc, (*buffer).into());
+        image(dc, rect(-16000, -8, 40960, 96), &bitmap, rect(0, 0, 32, 32));
+        let color = GetPixel(dc, 12, 12);
+        SelectObject(dc, old);
+        let _ = DeleteDC(dc);
+        assert_eq!(color, rgb(0x773311));
+    }
+}
+
 pub fn overlay(dc: HDC, c: &Capture, hwnd: HWND, lang: Language) {
     let (w, h) = (c.screen.width as i32, c.screen.height as i32);
     let s = |v: i32| v * unsafe { GetDpiForWindow(hwnd) } as i32 / 96;
-    image(dc, rect(0, 0, w, h), &c.screen);
+    let screen = rect(0, 0, w, h);
+    image(dc, screen, &c.screen, screen);
     let region = c.region();
     let r = region.unwrap_or_default();
     unsafe {
@@ -596,9 +678,15 @@ pub fn editor(dc: HDC, l: &Layout, e: &Editor, icon: HICON, hotkey: Option<&str>
         fill(dc, rect(s(76), s(63), 1, h), BORDER);
         fill(dc, rect(s(76), h - s(56), w, s(56)), WHITE);
         fill(dc, rect(s(76), h - s(56), w, 1), BORDER);
+        let saved = unsafe {
+            let c = l.canvas;
+            let saved = SaveDC(dc);
+            IntersectClipRect(dc, c.left, c.top, c.right, c.bottom);
+            saved
+        };
         let r = l.image;
         fill(dc, r.inset(-2), 0xd7dfe9);
-        image(dc, r, e.image());
+        image(dc, r, e.image(), l.canvas);
         if let Some(anchor) = e.empty_text_anchor() {
             let pos = l.screen(anchor);
             let height = ((16. + 2. * e.width as f32) * l.scale).round().max(10.) as i32;
@@ -625,6 +713,9 @@ pub fn editor(dc: HDC, l: &Layout, e: &Editor, icon: HICON, hotkey: Option<&str>
                 }
             }
         }
+        unsafe {
+            let _ = RestoreDC(dc, saved);
+        }
         if e.editing_text() {
             let field = l.text_field();
             label(
@@ -638,38 +729,35 @@ pub fn editor(dc: HDC, l: &Layout, e: &Editor, icon: HICON, hotkey: Option<&str>
             rounded(dc, field, s(8), 0x6090e5);
             rounded(dc, field.inset(s(1)), s(7), WHITE);
         } else {
-            let mut size = format!("{} × {}", e.base.width, e.base.height);
-            if w >= s(800) {
-                size.push_str(&format!("   ·   {:.0}%", l.scale * 100.));
+            if w >= s(940) {
+                label(
+                    dc,
+                    rect(s(216), h - s(56), s(112), s(56)),
+                    &format!("{} × {}", e.base.width, e.base.height),
+                    s(12),
+                    MUTED,
+                    false,
+                );
             }
-            label(
-                dc,
-                rect(
-                    s(82),
-                    h - s(56),
-                    s(158).min((w + s(76)) / 2 - s(265)),
-                    s(56),
-                ),
-                &size,
-                s(12),
-                MUTED,
-                false,
-            );
+            let tool_hint;
             let status = if let Some(hover) = e.hover {
                 match hover {
                     Action::Capture => lang.t("New capture   Ctrl+N", "새 캡처   Ctrl+N"),
                     Action::Settings => lang.t("Settings   Ctrl+,", "설정   Ctrl+,"),
+                    Action::Help => lang.t("Keyboard shortcuts   F1", "단축키 도움말   F1"),
                     Action::Undo => lang.t("Undo   Ctrl+Z", "실행 취소   Ctrl+Z"),
                     Action::Redo => lang.t("Redo   Ctrl+Y", "다시 실행   Ctrl+Y"),
                     Action::Delete => lang.t("Delete   Del", "삭제   Del"),
                     Action::Save => lang.t("Save PNG   Ctrl+S", "PNG 저장   Ctrl+S"),
                     Action::Copy => lang.t("Copy image   Ctrl+C", "비트맵 복사   Ctrl+C"),
-                    Action::Tool(Tool::Select) => lang.t("Select and move   V", "선택 및 이동   V"),
-                    Action::Tool(Tool::Arrow) => lang.t("Arrow   A", "화살표   A"),
-                    Action::Tool(Tool::Line) => lang.t("Line   L", "직선   L"),
-                    Action::Tool(Tool::Rect) => lang.t("Rectangle   R", "사각형   R"),
-                    Action::Tool(Tool::Oval) => lang.t("Oval   O", "타원   O"),
-                    Action::Tool(Tool::Text) => lang.t("Text   T", "텍스트   T"),
+                    Action::ZoomOut => lang.t("Zoom out   −", "축소   −"),
+                    Action::ZoomIn => lang.t("Zoom in   +", "확대   +"),
+                    Action::ActualSize => lang.t("Actual size   1", "원본 크기   1"),
+                    Action::Tool(tool) => {
+                        let &(_, key, en, ko) = TOOLS.iter().find(|(t, ..)| *t == tool).unwrap();
+                        tool_hint = format!("{}   {}", lang.t(en, ko), char::from(key));
+                        &tool_hint
+                    }
                     Action::Width(_) => lang.t("Line width / text size", "굵기 / 글자 크기"),
                     Action::Color(_) => lang.t("Change color", "색상 변경"),
                     Action::FinishText(_) => "",
@@ -688,6 +776,8 @@ pub fn editor(dc: HDC, l: &Layout, e: &Editor, icon: HICON, hotkey: Option<&str>
                     "Drag to move · Del to delete",
                     "드래그로 이동   ·   Del로 삭제",
                 )
+            } else if l.can_pan() {
+                lang.t("Space + drag to pan", "Space + 드래그로 이동")
             } else {
                 match e.tool {
                     Tool::Select => lang.t("Click an item to edit it", "편집할 요소를 클릭하세요"),
@@ -746,7 +836,7 @@ pub fn editor(dc: HDC, l: &Layout, e: &Editor, icon: HICON, hotkey: Option<&str>
                     rounded(dc, r, s(8), if active { TINT } else { LIGHT });
                 }
                 tool_icon(dc, l, r, tool, color);
-                if let Some(&(_, en, ko)) = TOOLS.iter().find(|(t, _, _)| *t == tool) {
+                if let Some(&(_, _, en, ko)) = TOOLS.iter().find(|(t, ..)| *t == tool) {
                     label(
                         dc,
                         rect(r.left, r.top + s(30), r.width(), s(20)),
@@ -782,12 +872,32 @@ pub fn editor(dc: HDC, l: &Layout, e: &Editor, icon: HICON, hotkey: Option<&str>
                 let t = s(width as i32);
                 rounded(dc, rect(x - s(11), y - t / 2, s(22), t), t / 2, INK);
             }
+            Action::ZoomOut | Action::ActualSize | Action::ZoomIn => {
+                if a == Action::ZoomOut {
+                    let group = rect(r.left, r.top, s(120), r.height());
+                    rounded(dc, group, s(8), BORDER);
+                    rounded(dc, group.inset(1), s(7), WHITE);
+                }
+                if hovered {
+                    rounded(dc, r.inset(1), s(7), LIGHT);
+                }
+                if a == Action::ActualSize {
+                    label(dc, r, &format!("{:.0}%", l.scale * 100.), s(13), INK, true);
+                } else {
+                    let bar = |dx, dy| rect(x - dx, y - dy, 2 * dx, 2 * dy);
+                    fill(dc, bar(s(6), s(1)), INK);
+                    if a == Action::ZoomIn {
+                        fill(dc, bar(s(1), s(6)), INK);
+                    }
+                }
+            }
             _ => {
                 let primary = matches!(a, Action::Copy | Action::FinishText(true))
                     || a == Action::Capture && !ready;
                 let (text, sz) = match a {
                     Action::Capture if !ready => (lang.t("＋   New capture", "＋   새 캡처"), 17),
                     Action::Capture => (lang.t("New capture", "＋ 새 캡처"), 14),
+                    Action::Help => ("?", 17),
                     Action::Settings => (lang.t("Settings", "설정"), 14),
                     Action::Undo => ("↶", 24),
                     Action::Redo => ("↷", 24),
@@ -800,7 +910,10 @@ pub fn editor(dc: HDC, l: &Layout, e: &Editor, icon: HICON, hotkey: Option<&str>
                 };
                 if primary {
                     rounded(dc, r, s(8), if hovered { 0xc93630 } else { ACCENT });
-                } else if matches!(a, Action::Save | Action::Capture | Action::Settings) {
+                } else if matches!(
+                    a,
+                    Action::Save | Action::Capture | Action::Settings | Action::Help
+                ) {
                     rounded(dc, r, s(8), BORDER);
                     rounded(dc, r.inset(1), s(7), if hovered { LIGHT } else { WHITE });
                 } else if hovered {

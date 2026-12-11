@@ -14,7 +14,9 @@ use windows::{
 };
 
 use crate::{
-    App, error_box,
+    App,
+    editor::{Action, TOOLS},
+    error_box,
     settings::{Language, Settings},
     shortcut::{self, Hotkey},
     ui,
@@ -33,7 +35,7 @@ const STARTUP: i32 = 13;
 const PREVIEW: i32 = 14;
 const SHORTCUT_LABEL: i32 = 15;
 const LANGUAGE_LABEL: i32 = 16;
-const TRAY_HINT: i32 = 17;
+const SHOW_TRAY: i32 = 17;
 const FIRST_MOD: i32 = 20;
 
 // An empty Win32 dialog template has three zero words for menu, class and title.
@@ -42,11 +44,12 @@ struct Template(DLGTEMPLATE, [u16; 3]);
 
 struct Dialog<'a> {
     app: RefCell<&'a mut App>,
+    help: bool,
     font: Owned<HFONT>,
     bold: Owned<HFONT>,
 }
 
-pub fn show(app: &mut App) -> Result<()> {
+pub fn show(app: &mut App, action: Action) -> Result<()> {
     let template = Template(
         DLGTEMPLATE {
             style: (WS_POPUP | WS_CAPTION | WS_SYSMENU).0 | (DS_MODALFRAME | DS_CENTER) as u32,
@@ -61,6 +64,7 @@ pub fn show(app: &mut App) -> Result<()> {
         let size = (GetDpiForWindow(owner) as i32 * 15) / 96;
         let dialog = Dialog {
             app: RefCell::new(app),
+            help: action == Action::Help,
             font: ui::font(size, false),
             bold: ui::font(size, true),
         };
@@ -101,6 +105,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         let id = (wp.0 & 0xffff) as i32;
         let notification = (wp.0 >> 16) as u32;
         let result = match id {
+            1 if state.help => EndDialog(hwnd, IDOK.0 as isize),
             1 => state.save(hwnd),
             2 => EndDialog(hwnd, IDCANCEL.0 as isize),
             RESET => set_hotkey(hwnd, Hotkey::default()),
@@ -126,8 +131,9 @@ impl Dialog<'_> {
             let mut client = RECT::default();
             GetWindowRect(hwnd, &mut outer)?;
             GetClientRect(hwnd, &mut client)?;
-            let width = px(468) + outer.right - outer.left - client.right;
-            let height = px(329) + outer.bottom - outer.top - client.bottom;
+            let (w, h) = if self.help { (632, 442) } else { (468, 329) };
+            let width = px(w) + outer.right - outer.left - client.right;
+            let height = px(h) + outer.bottom - outer.top - client.bottom;
             SetWindowPos(
                 hwnd,
                 None,
@@ -163,6 +169,96 @@ impl Dialog<'_> {
                 Ok(())
             };
             let label = WINDOW_STYLE::default();
+            if self.help {
+                let lang = current.lang;
+                SetWindowTextW(
+                    hwnd,
+                    &HSTRING::from(
+                        lang.t("RCapture · Keyboard shortcuts", "RCapture · 단축키 도움말"),
+                    ),
+                )?;
+                let heading =
+                    |x, y, title| control(-1, w!("STATIC"), title, label, [x, y, 272, 24], true);
+                let row = |x, y, key: &str, name: &str| -> Result<()> {
+                    control(-1, w!("STATIC"), key, label, [x, y, 134, 24], true)?;
+                    control(-1, w!("STATIC"), name, label, [x + 138, y, 150, 24], false)
+                };
+                heading(24, 18, lang.t("Tools", "도구"))?;
+                for (i, (_, key, en, ko)) in TOOLS.iter().enumerate() {
+                    row(
+                        24,
+                        50 + i as i32 * 26,
+                        &char::from(*key).to_string(),
+                        lang.t(en, ko),
+                    )?;
+                }
+                row(
+                    24,
+                    206,
+                    lang.t("Shift + drag", "Shift + 드래그"),
+                    lang.t("Square, circle, 45°", "정사각형, 원, 45°"),
+                )?;
+                heading(24, 244, lang.t("View", "보기"))?;
+                row(24, 276, "+  /  −", lang.t("Zoom in / out", "확대 / 축소"))?;
+                row(24, 302, "1", lang.t("Actual size", "원본 크기"))?;
+                row(
+                    24,
+                    328,
+                    lang.t("Wheel", "마우스 휠"),
+                    lang.t("Zoom at cursor", "커서 기준 확대·축소"),
+                )?;
+                row(
+                    24,
+                    354,
+                    lang.t("Space + drag", "Space + 드래그"),
+                    lang.t("Pan", "화면 이동"),
+                )?;
+
+                heading(326, 18, lang.t("Capture and edit", "캡처와 편집"))?;
+                let app = self.app.borrow();
+                let global = app
+                    .shortcut_label
+                    .as_deref()
+                    .unwrap_or(lang.t("Unavailable", "사용 불가"));
+                for (i, (key, en, ko)) in [
+                    (global, "Global capture", "전역 캡처"),
+                    ("Ctrl+N", "New capture", "새 캡처"),
+                    ("Ctrl+C", "Copy image", "이미지 복사"),
+                    ("Ctrl+S", "Save PNG", "PNG 저장"),
+                    ("Ctrl+Z", "Undo", "실행 취소"),
+                    ("Ctrl+Y", "Redo", "다시 실행"),
+                    ("Ctrl+Shift+Z", "Redo", "다시 실행"),
+                    ("Delete", "Delete selection", "선택 항목 삭제"),
+                    ("Enter", "Confirm text", "텍스트 입력 완료"),
+                    ("Esc", "Cancel", "취소"),
+                    ("Ctrl+,", "Settings", "설정"),
+                    ("?  /  F1", "Keyboard shortcuts", "단축키 도움말"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    row(326, 50 + i as i32 * 28, key, lang.t(en, ko))?;
+                }
+                control(
+                    -1,
+                    w!("STATIC"),
+                    lang.t(
+                        "Editor shortcuts pause while you type.",
+                        "텍스트 입력 중에는 편집 단축키가 작동하지 않습니다.",
+                    ),
+                    label,
+                    [24, 399, 470, 26],
+                    false,
+                )?;
+                return control(
+                    IDOK.0,
+                    w!("BUTTON"),
+                    lang.t("Close", "닫기"),
+                    WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                    [508, 392, 100, 34],
+                    false,
+                );
+            }
             let checkbox = WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
             let combo = WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32);
             control(
@@ -229,13 +325,14 @@ impl Dialog<'_> {
             )?;
             set_checked(hwnd, STARTUP, current.startup)?;
             control(
-                TRAY_HINT,
-                w!("STATIC"),
+                SHOW_TRAY,
+                w!("BUTTON"),
                 "",
-                label,
-                [44, 224, 400, 40],
+                checkbox,
+                [24, 230, 420, 26],
                 false,
             )?;
+            set_checked(hwnd, SHOW_TRAY, current.show_tray)?;
             control(
                 IDCANCEL.0,
                 w!("BUTTON"),
@@ -278,6 +375,7 @@ impl Dialog<'_> {
             lang,
             hotkey,
             startup: checked(hwnd, STARTUP),
+            show_tray: checked(hwnd, SHOW_TRAY),
         };
         self.app.borrow_mut().apply_settings(next)?;
         unsafe { EndDialog(hwnd, IDOK.0 as isize) }
@@ -300,9 +398,9 @@ fn translate(hwnd: HWND, lang: Language) -> Result<()> {
                 "Windows 로그인 시 RCapture 실행",
             ),
             (
-                TRAY_HINT,
-                "RCapture starts in the system tray.",
-                "로그인하면 시스템 트레이에서 대기합니다.",
+                SHOW_TRAY,
+                "Show icon in the system tray",
+                "시스템 트레이에 아이콘 표시",
             ),
             (IDCANCEL.0, "Cancel", "취소"),
             (IDOK.0, "Save", "저장"),
