@@ -3,7 +3,7 @@ use crate::{
     model::{Document, Kind, Mark, Point},
     refresh,
     render::Renderer,
-    settings::Language,
+    settings::{Language, Theme},
     ui::{self, Layout, RectExt},
 };
 use windows::{
@@ -85,6 +85,7 @@ pub struct Editor {
     text: Option<TextEdit>,
     input_font: Owned<HFONT>,
     pub lang: Language,
+    pub palette: ui::Palette,
     pub base: Bitmap,
     output: Bitmap,
     pub doc: Document,
@@ -93,6 +94,7 @@ pub struct Editor {
     preview: Bitmap,
     pub tool: Tool,
     pub color: u32,
+    swatch_before: Option<(u32, Option<usize>)>,
     pub width: u8,
     pub hover: Option<Action>,
     pub notice: &'static str,
@@ -132,6 +134,7 @@ impl Editor {
             text: None,
             input_font: Owned::default(),
             lang: Language::English,
+            palette: ui::Palette::LIGHT,
             base: Bitmap::default(),
             output: Bitmap::default(),
             doc: Document::default(),
@@ -140,6 +143,7 @@ impl Editor {
             preview: Bitmap::default(),
             tool: Tool::default(),
             color: ui::COLORS[0],
+            swatch_before: None,
             width: ui::WIDTHS[0],
             hover: None,
             notice: "",
@@ -156,7 +160,20 @@ impl Editor {
         })
     }
 
+    pub fn set_theme(&mut self, theme: Theme) {
+        let palette = ui::Palette::resolve(theme);
+        if palette.dark != self.palette.dark {
+            self.palette = palette;
+            self.icons.clear();
+            ui::theme_title(self.hwnd, palette.dark);
+            ui::theme_control(self.input, palette.dark);
+            refresh(self.input);
+            refresh(self.hwnd);
+        }
+    }
+
     pub fn load(&mut self, base: Bitmap, default_tool: Tool) {
+        self.finish_swatch_click(false);
         // Always keep the work being edited, even if it is the oldest capture.
         self.history.truncate(1);
         self.store_current();
@@ -332,11 +349,35 @@ impl Editor {
         Ok(&self.icons.push_mut((key, icon)).1)
     }
 
-    pub fn custom_swatch(&self, saved: Option<u32>) -> Option<u32> {
-        if ui::COLORS.contains(&self.color) {
-            saved
+    // Windows sends the first click before a double-click. Show the color now,
+    // but leave undo and redo untouched until the next action resolves the click.
+    pub fn select_swatch(&mut self, color: u32) {
+        if self.color != color {
+            self.swatch_before = Some((self.color, self.doc.selected));
+            self.show_swatch_color(color, self.doc.selected);
+        }
+    }
+
+    fn show_swatch_color(&mut self, color: u32, selected: Option<usize>) {
+        self.color = color;
+        if let Some(i) = selected {
+            self.doc.marks[i].color = color;
+            self.changed();
         } else {
-            Some(self.color)
+            refresh(self.hwnd);
+        }
+    }
+
+    fn finish_swatch_click(&mut self, double: bool) {
+        let Some((original, selected)) = self.swatch_before.take() else {
+            return;
+        };
+        if double {
+            self.show_swatch_color(original, selected);
+        } else if let Some(i) = selected {
+            let mut before = self.doc.marks.clone();
+            before[i].color = original;
+            self.doc.record_before(before, None);
         }
     }
 
@@ -398,6 +439,11 @@ impl Editor {
         refresh(self.hwnd);
     }
 
+    pub fn prepare_capture_preview(&mut self) {
+        // Share one thumbnail with history, large enough for the popup at 150% DPI.
+        self.preview = self.base.thumbnail_within(456, 204);
+    }
+
     fn save(&mut self) -> Result<bool> {
         self.render()?;
         if self.image().save_as(self.hwnd, self.lang)? {
@@ -431,6 +477,7 @@ impl Editor {
     }
 
     pub fn act(&mut self, action: Action) -> Result<()> {
+        self.finish_swatch_click(false);
         if self.base.width == 0 || self.dragging() {
             return Ok(());
         }
@@ -702,6 +749,7 @@ impl Editor {
         }
         let had_text = self.editing_text();
         let button = l.action(p, had_text);
+        self.finish_swatch_click(double && button == Some(Action::CustomColor));
         if button == Some(Action::RestoreHistory(self.active))
             || double && matches!(button, Some(Action::RemoveHistory(_)))
         {
@@ -1028,6 +1076,62 @@ fn bare_editor_releases_its_composited_bitmap() -> Result<()> {
 }
 
 #[test]
+fn custom_color_click_is_immediate_and_double_click_is_one_edit() -> Result<()> {
+    with_editor(|e| {
+        e.load(
+            Bitmap {
+                width: 160,
+                height: 96,
+                pixels: vec![255; 160 * 96 * 4],
+            },
+            Tool::Rect,
+        );
+        let l = e.layout();
+        let start = l.screen(Point { x: 20., y: 20. });
+        e.down(start, false)?;
+        e.up(l.screen(Point { x: 130., y: 75. }));
+        let original = e.color;
+        let saved = 0x275da1;
+        let swatch = (0..l.client.right)
+            .map(|x| POINT {
+                x,
+                y: l.client.bottom - l.px(28),
+            })
+            .find(|&p| l.action(p, false) == Some(Action::CustomColor))
+            .unwrap();
+
+        e.select_swatch(saved);
+        assert_eq!(e.color, saved);
+        assert_eq!(e.doc.marks[0].color, saved);
+        e.act(Action::Undo)?;
+        assert_eq!(e.doc.marks[0].color, original);
+
+        e.down(start, false)?;
+        e.up(start);
+        e.select_swatch(saved);
+        assert!(e.down(swatch, true)? == Some(Action::CustomColor));
+        assert_eq!(e.color, original);
+        assert_eq!(e.doc.marks[0].color, original);
+        // Cancel leaves the previous redo available.
+        e.act(Action::Redo)?;
+        assert_eq!(e.doc.marks[0].color, saved);
+        e.act(Action::Undo)?;
+
+        e.down(start, false)?;
+        e.up(start);
+        e.select_swatch(saved);
+        e.down(swatch, true)?;
+        e.act(Action::Color(0xd3467b))?;
+        assert_eq!(e.doc.marks[0].color, 0xd3467b);
+        e.act(Action::Undo)?;
+        assert_eq!(e.doc.marks[0].color, original);
+        e.act(Action::Undo)?;
+        assert!(e.doc.marks.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
 fn reapplying_selected_style_skips_compositing_and_undo() -> Result<()> {
     with_editor(|e| unsafe {
         e.load(
@@ -1057,6 +1161,63 @@ fn reapplying_selected_style_skips_compositing_and_undo() -> Result<()> {
         assert!(e.doc.marks[0] == original);
         e.act(Action::Undo)?;
         assert!(e.doc.marks.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn switching_themes_leaves_the_image_and_annotation_colors_unchanged() -> Result<()> {
+    with_editor(|e| {
+        e.load(
+            Bitmap {
+                width: 160,
+                height: 96,
+                pixels: [240, 245, 250, 255].repeat(160 * 96),
+            },
+            Tool::Rect,
+        );
+        let l = e.layout();
+        e.act(Action::Color(0x182334))?;
+        e.down(l.screen(Point { x: 15., y: 20. }), false)?;
+        e.up(l.screen(Point { x: 130., y: 75. }));
+        e.render()?;
+        let pixels = e.image().pixels.clone();
+        for theme in [Theme::Dark, Theme::Light] {
+            e.set_theme(theme);
+            e.render()?;
+            assert_eq!(e.palette.dark, theme == Theme::Dark);
+            assert_eq!(e.color, 0x182334);
+            assert_eq!(e.doc.marks[0].color, e.color);
+            assert!(e.image().pixels == pixels);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn capture_preview_reuses_the_newest_history_thumbnail() -> Result<()> {
+    with_editor(|e| {
+        for shade in [32, 128] {
+            e.load(
+                Bitmap {
+                    width: 848,
+                    height: 406,
+                    pixels: [shade, shade, shade, 255].repeat(848 * 406),
+                },
+                Tool::Rect,
+            );
+        }
+        e.prepare_capture_preview();
+        let preview = e.history_preview(0);
+        assert_eq!((preview.width, preview.height), (424, 203));
+        let pixels = preview.pixels.as_ptr();
+        e.render()?;
+        e.act(Action::RestoreHistory(1))?;
+        assert_eq!(e.image().pixels[0], 32);
+        assert_eq!(e.history_preview(0).pixels.as_ptr(), pixels);
+        e.act(Action::RestoreHistory(0))?;
+        assert_eq!(e.image().pixels[0], 128);
+        assert_eq!(e.history_preview(0).pixels.as_ptr(), pixels);
         Ok(())
     })
 }

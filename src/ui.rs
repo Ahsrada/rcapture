@@ -17,13 +17,14 @@ use windows::{
     core::{Owned, PCWSTR, Result, w},
 };
 
+mod preview;
+mod theme;
+pub use preview::Preview;
+pub use theme::{Palette, theme_control, theme_title};
+
 const INK: u32 = 0x182334;
-const MUTED: u32 = 0x606c80;
-const LIGHT: u32 = 0xf1f4f8;
-const BORDER: u32 = 0xdde3ec;
 const WHITE: u32 = 0xffffff;
 const ACCENT: u32 = 0xe34239;
-const TINT: u32 = 0xffedea;
 pub const COLORS: [u32; 6] = [0xf43e42, 0xff9c16, 0x0ba875, 0x2276ee, 0x9350e8, 0x202631];
 pub const WIDTHS: [u8; 3] = [3, 6, 10];
 
@@ -356,7 +357,7 @@ fn fill(dc: HDC, r: RECT, color: u32) {
     }
 }
 
-fn rounded(dc: HDC, r: RECT, radius: i32, color: u32) {
+pub(crate) fn rounded(dc: HDC, r: RECT, radius: i32, color: u32) {
     unsafe {
         let pen = SelectObject(dc, GetStockObject(NULL_PEN));
         let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
@@ -413,7 +414,19 @@ pub fn font(size: i32, bold: bool) -> Owned<HFONT> {
     }
 }
 
-fn label(dc: HDC, mut r: RECT, text: &str, size: i32, color: u32, bold: bool) {
+pub(crate) fn label(dc: HDC, mut r: RECT, text: &str, size: i32, color: u32, bold: bool) {
+    draw_label(dc, &mut r, text, size, color, bold, DT_CENTER);
+}
+
+fn draw_label(
+    dc: HDC,
+    r: &mut RECT,
+    text: &str,
+    size: i32,
+    color: u32,
+    bold: bool,
+    align: DRAW_TEXT_FORMAT,
+) {
     let mut text: Vec<u16> = text.encode_utf16().collect();
     unsafe {
         let font = font(size, bold);
@@ -423,8 +436,8 @@ fn label(dc: HDC, mut r: RECT, text: &str, size: i32, color: u32, bold: bool) {
         DrawTextW(
             dc,
             &mut text,
-            &mut r,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            r,
+            align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
         SelectObject(dc, old);
     }
@@ -575,6 +588,24 @@ fn large_zoom_draws_the_visible_source_rows_and_columns() {
     }
 }
 
+fn monitor_at(pointer: POINT) -> Option<(MONITORINFO, u32)> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let (mut dpi, mut dpi_y) = (0, 0);
+    unsafe {
+        let monitor = MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_err() || dpi == 0 {
+            dpi = USER_DEFAULT_SCREEN_DPI;
+        }
+    }
+    Some((info, dpi))
+}
+
 #[derive(Clone, Copy)]
 pub struct CaptureGuide {
     desktop_origin: POINT,
@@ -594,22 +625,7 @@ impl CaptureGuide {
     }
 
     fn at(pointer: POINT, desktop_origin: POINT, desktop: RECT) -> Option<Self> {
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let (mut dpi, mut dpi_y) = (0, 0);
-        unsafe {
-            let monitor = MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST);
-            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-                return None;
-            }
-            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_err()
-                || dpi == 0
-            {
-                dpi = USER_DEFAULT_SCREEN_DPI;
-            }
-        }
+        let (info, dpi) = monitor_at(pointer)?;
         Self::from_monitor(info.rcMonitor, desktop_origin, desktop, dpi)
     }
 
@@ -679,15 +695,18 @@ impl CaptureGuide {
         self.at_point(p, desktop).bounds
     }
 
+    pub fn screen_point(&self, p: POINT) -> POINT {
+        POINT {
+            x: p.x + self.desktop_origin.x,
+            y: p.y + self.desktop_origin.y,
+        }
+    }
+
     fn at_point(self, p: POINT, desktop: RECT) -> Self {
         if self.bounds.contains(p) {
             return self;
         }
-        let point = POINT {
-            x: p.x + self.desktop_origin.x,
-            y: p.y + self.desktop_origin.y,
-        };
-        Self::at(point, self.desktop_origin, desktop).unwrap_or(self)
+        Self::at(self.screen_point(p), self.desktop_origin, desktop).unwrap_or(self)
     }
 
     fn badge(&self, r: RECT) -> RECT {
@@ -735,18 +754,22 @@ fn capture_size_badge_stays_on_the_monitor_near_the_selection_edge() {
     assert_eq!(guide.badge(selection), rect(4282, 0, 198, 43));
 }
 
-fn capture_toolbar(dc: HDC, c: &Capture, lang: Language) {
+fn capture_toolbar(dc: HDC, c: &Capture, lang: Language, palette: Palette) {
     let guide = c.guide;
     let s = |n| guide.px(n);
     let bar = guide.toolbar();
-    rounded(dc, bar, s(12), INK);
+    rounded(dc, bar, s(12), palette.surface);
     for (button, r) in guide.buttons() {
         let (key, name) = match button {
             Button::Mode(Mode::Area) => ("1", lang.t("Area", "영역")),
             Button::Mode(Mode::Window) => ("2", lang.t("Window", "창")),
             Button::Mode(Mode::Screen) => ("3", lang.t("Full screen", "전체 화면")),
             Button::OpenEditor => {
-                fill(dc, rect(r.left - s(3), r.top + s(7), s(1), s(24)), 0x435067);
+                fill(
+                    dc,
+                    rect(r.left - s(3), r.top + s(7), s(1), s(24)),
+                    palette.selected,
+                );
                 ("E", lang.t("Open editor", "편집기 열기"))
             }
         };
@@ -756,7 +779,7 @@ fn capture_toolbar(dc: HDC, c: &Capture, lang: Language) {
                 dc,
                 r.inset(s(1)),
                 s(7),
-                if active { ACCENT } else { 0x314157 },
+                if active { ACCENT } else { palette.hover },
             );
         }
         let keycap = rect(
@@ -765,13 +788,18 @@ fn capture_toolbar(dc: HDC, c: &Capture, lang: Language) {
             s(20),
             s(20),
         );
-        rounded(dc, keycap, s(4), if active { WHITE } else { 0x435067 });
+        rounded(
+            dc,
+            keycap,
+            s(4),
+            if active { WHITE } else { palette.selected },
+        );
         label(
             dc,
             keycap,
             key,
             s(13),
-            if active { ACCENT } else { WHITE },
+            if active { ACCENT } else { palette.ink },
             true,
         );
         let text = rect(
@@ -780,7 +808,14 @@ fn capture_toolbar(dc: HDC, c: &Capture, lang: Language) {
             r.right - keycap.right - s(5),
             r.height(),
         );
-        label(dc, text, name, s(14), WHITE, true);
+        label(
+            dc,
+            text,
+            name,
+            s(14),
+            if active { WHITE } else { palette.ink },
+            true,
+        );
     }
     let hint = match c.mode {
         Mode::Area => lang.t(
@@ -801,7 +836,7 @@ fn capture_toolbar(dc: HDC, c: &Capture, lang: Language) {
         rect(bar.left + s(4), bar.top + s(44), bar.width() - s(8), s(29)),
         hint,
         s(13),
-        0xdce4f0,
+        palette.muted,
         false,
     );
 }
@@ -834,7 +869,7 @@ pub fn overlay_damage(c: &Capture, previous: Option<RECT>, toolbar_changed: bool
     area
 }
 
-pub fn overlay(dc: HDC, c: &Capture, lang: Language, clip: RECT) {
+pub fn overlay(dc: HDC, c: &Capture, lang: Language, palette: Palette, clip: RECT) {
     let (w, h) = (c.screen.width as i32, c.screen.height as i32);
     let screen = rect(0, 0, w, h);
     image(dc, screen, &c.screen, clip);
@@ -894,22 +929,29 @@ pub fn overlay(dc: HDC, c: &Capture, lang: Language, clip: RECT) {
         }
         let size = format!("{} × {}", r.width(), r.height());
         let badge = guide.badge(r);
-        rounded(dc, badge, guide.px(6), INK);
-        label(dc, badge, &size, guide.px(13), WHITE, true);
+        rounded(dc, badge, guide.px(6), palette.surface);
+        label(dc, badge, &size, guide.px(13), palette.ink, true);
     }
     if c.origin.is_none() {
-        capture_toolbar(dc, c, lang);
+        capture_toolbar(dc, c, lang, palette);
     }
 }
 
-fn welcome(dc: HDC, l: &Layout, hotkey: Option<&str>, tray: bool, lang: Language) {
+fn welcome(
+    dc: HDC,
+    l: &Layout,
+    hotkey: Option<&str>,
+    tray: bool,
+    lang: Language,
+    palette: Palette,
+) {
     let s = |v| l.px(v);
     let x = l.client.width() / 2;
     let y = l.client.height() / 2;
     let panel = |a, b, w, h| rect(x + s(a), y + s(b), s(w), s(h));
-    rounded(dc, panel(-85, -155, 170, 109), s(13), 0xdce3ef);
-    rounded(dc, panel(-85, -159, 170, 109), s(13), WHITE);
-    rounded(dc, panel(-74, -132, 148, 71), s(6), 0xe9eef7);
+    rounded(dc, panel(-85, -155, 170, 109), s(13), palette.border);
+    rounded(dc, panel(-85, -159, 170, 109), s(13), palette.surface);
+    rounded(dc, panel(-74, -132, 148, 71), s(6), palette.hover);
     for (i, color) in [0xf76e62, 0xffbe59, 0x47c892].into_iter().enumerate() {
         rounded(dc, panel(-71 + i as i32 * 10, -149, 6, 6), s(3), color);
     }
@@ -934,7 +976,7 @@ fn welcome(dc: HDC, l: &Layout, hotkey: Option<&str>, tray: bool, lang: Language
         x: x + s(a),
         y: y + s(b),
     };
-    line(dc, &[p(89, -47), p(23, -98)], WHITE, s(12));
+    line(dc, &[p(89, -47), p(23, -98)], palette.surface, s(12));
     line(dc, &[p(89, -47), p(23, -98)], ACCENT, s(8));
     line(dc, &[p(32, -68), p(23, -98), p(54, -97)], ACCENT, s(8));
     label(
@@ -945,7 +987,7 @@ fn welcome(dc: HDC, l: &Layout, hotkey: Option<&str>, tray: bool, lang: Language
             "원하는 영역을 캡처하세요",
         ),
         s(25),
-        INK,
+        palette.ink,
         true,
     );
     let hint = match hotkey {
@@ -960,7 +1002,14 @@ fn welcome(dc: HDC, l: &Layout, hotkey: Option<&str>, tray: bool, lang: Language
             )
             .to_owned(),
     };
-    label(dc, panel(-305, 109, 610, 32), &hint, s(14), MUTED, false);
+    label(
+        dc,
+        panel(-305, 109, 610, 32),
+        &hint,
+        s(14),
+        palette.muted,
+        false,
+    );
     let background = if tray {
         lang.t(
             "RCapture keeps running when you close the window. Right-click the tray icon to exit.",
@@ -977,7 +1026,7 @@ fn welcome(dc: HDC, l: &Layout, hotkey: Option<&str>, tray: bool, lang: Language
         rect(0, l.client.bottom - s(53), l.client.width(), s(30)),
         background,
         s(12),
-        MUTED,
+        palette.muted,
         false,
     );
 }
@@ -995,9 +1044,10 @@ pub fn editor(
     let (w, h) = (l.client.width(), l.client.height());
     let ready = e.base.width != 0;
     let lang = e.lang;
-    fill(dc, l.client, LIGHT);
-    fill(dc, rect(0, 0, w, s(62)), WHITE);
-    fill(dc, rect(0, s(62), w, 1), BORDER);
+    let palette = e.palette;
+    fill(dc, l.client, palette.canvas);
+    fill(dc, rect(0, 0, w, s(62)), palette.surface);
+    fill(dc, rect(0, s(62), w, 1), palette.border);
     unsafe {
         let _ = DrawIconEx(dc, s(20), s(15), icon, s(32), s(32), 0, None, DI_NORMAL);
     }
@@ -1006,15 +1056,19 @@ pub fn editor(
         rect(s(55), 0, s(94), s(60)),
         "RCapture",
         s(18),
-        INK,
+        palette.ink,
         true,
     );
     if ready {
-        fill(dc, rect(0, s(63), s(76), h), WHITE);
-        fill(dc, rect(s(76), s(63), 1, h), BORDER);
-        fill(dc, rect(s(76), h - s(56), w, s(56)), WHITE);
-        fill(dc, rect(s(76), h - s(56), w, 1), BORDER);
-        fill(dc, rect(s(12), l.history_divider(), s(52), 1), BORDER);
+        fill(dc, rect(0, s(63), s(76), h), palette.surface);
+        fill(dc, rect(s(76), s(63), 1, h), palette.border);
+        fill(dc, rect(s(76), h - s(56), w, s(56)), palette.surface);
+        fill(dc, rect(s(76), h - s(56), w, 1), palette.border);
+        fill(
+            dc,
+            rect(s(12), l.history_divider(), s(52), 1),
+            palette.border,
+        );
         let saved = unsafe {
             let c = l.canvas;
             let saved = SaveDC(dc);
@@ -1022,7 +1076,7 @@ pub fn editor(
             saved
         };
         let r = l.image;
-        fill(dc, r.inset(-2), 0xd7dfe9);
+        fill(dc, r.inset(-2), palette.border);
         image(dc, r, e.image(), l.canvas);
         if let Some(anchor) = e.empty_text_anchor() {
             let pos = l.screen(anchor);
@@ -1064,7 +1118,7 @@ pub fn editor(
                 true,
             );
             rounded(dc, field, s(8), 0x6090e5);
-            rounded(dc, field.inset(s(1)), s(7), WHITE);
+            rounded(dc, field.inset(s(1)), s(7), palette.surface);
         } else {
             if w >= s(996) {
                 label(
@@ -1072,7 +1126,7 @@ pub fn editor(
                     rect(s(216), h - s(56), s(112), s(56)),
                     &format!("{} × {}", e.base.width, e.base.height),
                     s(12),
-                    MUTED,
+                    palette.muted,
                     false,
                 );
             }
@@ -1102,7 +1156,10 @@ pub fn editor(
                     }
                     Action::Width(_) => lang.t("Line width / text size", "굵기 / 글자 크기"),
                     Action::Color(_) => lang.t("Change color", "색상 변경"),
-                    Action::CustomColor => lang.t("Custom color", "사용자 지정 색상"),
+                    Action::CustomColor if custom_color.is_some() => {
+                        lang.t("Double-click to change color", "더블클릭으로 색상 변경")
+                    }
+                    Action::CustomColor => lang.t("Choose a custom color", "사용자 지정 색상 선택"),
                     Action::FinishText(_) => "",
                 }
             } else if e
@@ -1134,7 +1191,7 @@ pub fn editor(
                     rect(w - s(193), h - s(56), s(185), s(56)),
                     status,
                     s(12),
-                    MUTED,
+                    palette.muted,
                     false,
                 );
             }
@@ -1143,7 +1200,12 @@ pub fn editor(
             let text_width = s(e.notice.chars().count() as i32 * 16);
             let width = text_width + s(52);
             let toast = rect((w + s(76) - width) / 2, h - s(108), width, s(40));
-            rounded(dc, toast, s(10), INK);
+            rounded(
+                dc,
+                toast,
+                s(10),
+                if palette.dark { palette.selected } else { INK },
+            );
             let check = |x, y| POINT {
                 x: toast.left + s(22 + x),
                 y: toast.top + s(20 + y),
@@ -1164,7 +1226,7 @@ pub fn editor(
             );
         }
     } else {
-        welcome(dc, l, hotkey, tray, lang);
+        welcome(dc, l, hotkey, tray, lang, palette);
     }
 
     l.buttons(e.editing_text(), |a, r| {
@@ -1176,21 +1238,21 @@ pub fn editor(
                 let preview = e.history_preview(i);
                 let active = i == l.active;
                 let outline = if active {
-                    ACCENT
+                    palette.accent
                 } else if hovered {
-                    MUTED
+                    palette.muted
                 } else {
-                    BORDER
+                    palette.border
                 };
                 rounded(dc, r, s(6), outline);
                 rounded(
                     dc,
                     r.inset(if active { s(2) } else { 1 }),
                     s(5),
-                    if active { TINT } else { LIGHT },
+                    if active { palette.tint } else { palette.hover },
                 );
                 if active {
-                    rounded(dc, rect(s(2), y - s(8), s(4), s(16)), s(2), ACCENT);
+                    rounded(dc, rect(s(2), y - s(8), s(4), s(16)), s(2), palette.accent);
                 }
                 let area = r.inset(s(3));
                 let scale = (area.width() as f32 / preview.width as f32)
@@ -1201,25 +1263,32 @@ pub fn editor(
                 image(dc, bounds, preview, bounds);
             }
             Action::RemoveHistory(_) => {
-                rounded(dc, r, s(10), WHITE);
+                rounded(dc, r, s(10), palette.surface);
                 rounded(
                     dc,
                     r.inset(s(2)),
                     s(8),
-                    if hovered { ACCENT } else { MUTED },
+                    if hovered { ACCENT } else { palette.muted },
                 );
                 let glyph = rect(r.left, r.top - s(1), r.width(), r.height());
-                label(dc, glyph, "×", s(15), WHITE, true);
+                label(
+                    dc,
+                    glyph,
+                    "×",
+                    s(15),
+                    if palette.dark && !hovered { INK } else { WHITE },
+                    true,
+                );
             }
             Action::Tool(tool) => {
                 let active = tool == e.tool;
-                let color = if active { ACCENT } else { INK };
+                let color = if active { palette.accent } else { palette.ink };
                 let bg = if active {
-                    TINT
+                    palette.tint
                 } else if hovered {
-                    LIGHT
+                    palette.hover
                 } else {
-                    WHITE
+                    palette.surface
                 };
                 if active || hovered {
                     rounded(dc, r, s(8), bg);
@@ -1257,8 +1326,8 @@ pub fn editor(
                 let (color, selected) = match a {
                     Action::Color(value) => (value, value == e.color),
                     _ => (
-                        e.custom_swatch(custom_color).unwrap_or(WHITE),
-                        !COLORS.contains(&e.color),
+                        custom_color.unwrap_or(palette.surface),
+                        custom_color == Some(e.color),
                     ),
                 };
                 let d = if hovered { s(12) } else { s(10) };
@@ -1272,12 +1341,17 @@ pub fn editor(
                 };
                 let light = 299 * (color >> 16) + 587 * ((color >> 8) & 255) + 114 * (color & 255)
                     > 150_000;
+                let needs_outline = if palette.dark {
+                    !light && (custom || color == COLORS[5])
+                } else {
+                    custom && light
+                };
                 if selected {
-                    dot(s(14), if custom && light { INK } else { color });
-                    dot(s(12), WHITE);
+                    dot(s(14), if needs_outline { palette.ink } else { color });
+                    dot(s(12), palette.surface);
                 }
-                if custom && light {
-                    dot(d + 1, if hovered { INK } else { 0xaab7c9 });
+                if needs_outline {
+                    dot(d + 1, if hovered { palette.ink } else { palette.muted });
                 }
                 dot(d, color);
                 if custom {
@@ -1290,27 +1364,43 @@ pub fn editor(
             }
             Action::Width(width) => {
                 if width == e.width || hovered {
-                    rounded(dc, r, s(7), if width == e.width { 0xe5eaf2 } else { LIGHT });
+                    rounded(
+                        dc,
+                        r,
+                        s(7),
+                        if width == e.width {
+                            palette.selected
+                        } else {
+                            palette.hover
+                        },
+                    );
                 }
                 let t = s(width as i32);
-                rounded(dc, rect(x - s(11), y - t / 2, s(22), t), t / 2, INK);
+                rounded(dc, rect(x - s(11), y - t / 2, s(22), t), t / 2, palette.ink);
             }
             Action::ZoomOut | Action::ActualSize | Action::ZoomIn => {
                 if a == Action::ZoomOut {
                     let group = rect(r.left, r.top, s(120), r.height());
-                    rounded(dc, group, s(8), BORDER);
-                    rounded(dc, group.inset(1), s(7), WHITE);
+                    rounded(dc, group, s(8), palette.border);
+                    rounded(dc, group.inset(1), s(7), palette.surface);
                 }
                 if hovered {
-                    rounded(dc, r.inset(1), s(7), LIGHT);
+                    rounded(dc, r.inset(1), s(7), palette.hover);
                 }
                 if a == Action::ActualSize {
-                    label(dc, r, &format!("{:.0}%", l.scale * 100.), s(13), INK, true);
+                    label(
+                        dc,
+                        r,
+                        &format!("{:.0}%", l.scale * 100.),
+                        s(13),
+                        palette.ink,
+                        true,
+                    );
                 } else {
                     let bar = |dx, dy| rect(x - dx, y - dy, 2 * dx, 2 * dy);
-                    fill(dc, bar(s(6), s(1)), INK);
+                    fill(dc, bar(s(6), s(1)), palette.ink);
                     if a == Action::ZoomIn {
-                        fill(dc, bar(s(1), s(6)), INK);
+                        fill(dc, bar(s(1), s(6)), palette.ink);
                     }
                 }
             }
@@ -1337,17 +1427,26 @@ pub fn editor(
                     a,
                     Action::Save | Action::Capture | Action::Settings | Action::Help
                 ) {
-                    rounded(dc, r, s(8), BORDER);
-                    rounded(dc, r.inset(1), s(7), if hovered { LIGHT } else { WHITE });
+                    rounded(dc, r, s(8), palette.border);
+                    rounded(
+                        dc,
+                        r.inset(1),
+                        s(7),
+                        if hovered {
+                            palette.hover
+                        } else {
+                            palette.surface
+                        },
+                    );
                 } else if hovered {
-                    rounded(dc, r, s(6), LIGHT);
+                    rounded(dc, r, s(6), palette.hover);
                 }
                 let color = if primary {
                     WHITE
                 } else if a == Action::Delete && e.doc.selected.is_none() {
-                    0x9ca7b7
+                    palette.disabled
                 } else {
-                    INK
+                    palette.ink
                 };
                 label(dc, r, text, s(sz), color, true);
             }

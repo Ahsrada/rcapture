@@ -159,7 +159,15 @@ impl Bitmap {
 
     // Average a bounded number of samples so thin strokes survive the reduction.
     pub fn thumbnail(&self) -> Self {
-        let step = self.width.max(self.height).div_ceil(160).max(1);
+        self.thumbnail_within(160, 160)
+    }
+
+    pub fn thumbnail_within(&self, max_width: u32, max_height: u32) -> Self {
+        let step = self
+            .width
+            .div_ceil(max_width)
+            .max(self.height.div_ceil(max_height))
+            .max(1);
         let width = self.width.div_ceil(step);
         let height = self.height.div_ceil(step);
         let mut pixels = Vec::with_capacity((width * height * 4) as usize);

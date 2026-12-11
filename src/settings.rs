@@ -26,11 +26,16 @@ const PREFERENCES_VALUE: PCWSTR = w!("Preferences");
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE: PCWSTR = w!("RCapture");
 const LEGACY_PREFERENCES_SIZE: usize = 9;
-const PREFERENCES_SIZE: usize = 15;
+const PREFERENCES_SIZE: usize = 19;
 const HIDE_TRAY: u8 = 1;
 const SKIP_EDITOR: u8 = 2;
+const SHOW_PREVIEW: u8 = 4;
+const LIGHT_THEME: u8 = 8;
+const DARK_THEME: u8 = 16;
 const RGB_MAX: u32 = 0xffffff;
 const RUN_COMMAND_LIMIT: usize = 260;
+const DEFAULT_PREVIEW_MS: u32 = 4_000;
+pub const MAX_PREVIEW_MS: u32 = 2_147_483_647;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language {
@@ -49,14 +54,31 @@ impl Language {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterCapture {
+    Editor,
+    Preview,
+    Clipboard,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub lang: Language,
     pub hotkey: Hotkey,
     pub startup: bool,
     pub show_tray: bool,
-    pub open_after_capture: bool,
+    pub after_capture: AfterCapture,
     pub default_tool: Tool,
     pub custom_color: Option<u32>,
+    pub theme: Theme,
+    pub preview_ms: u32,
 }
 
 impl Default for Settings {
@@ -66,9 +88,11 @@ impl Default for Settings {
             hotkey: Hotkey::default(),
             startup: false,
             show_tray: true,
-            open_after_capture: true,
+            after_capture: AfterCapture::Preview,
             default_tool: Tool::default(),
             custom_color: None,
+            theme: Theme::default(),
+            preview_ms: DEFAULT_PREVIEW_MS,
         }
     }
 }
@@ -124,7 +148,9 @@ impl Settings {
     }
 
     fn save_to(self, previous: Self, preferences_key: PCWSTR, run_key: PCWSTR) -> Result<()> {
-        if self.custom_color.is_some_and(|rgb| rgb > RGB_MAX) {
+        if self.custom_color.is_some_and(|rgb| rgb > RGB_MAX)
+            || !(1..=MAX_PREVIEW_MS).contains(&self.preview_ms)
+        {
             return Err(ERROR_INVALID_PARAMETER.into());
         }
         let startup_changed = self.startup != previous.startup;
@@ -168,15 +194,24 @@ impl Settings {
         if !self.show_tray {
             data[9] |= HIDE_TRAY;
         }
-        if !self.open_after_capture {
-            data[9] |= SKIP_EDITOR;
-        }
+        // Older releases see Preview as Clipboard.
+        data[9] |= match self.after_capture {
+            AfterCapture::Editor => 0,
+            AfterCapture::Preview => SKIP_EDITOR | SHOW_PREVIEW,
+            AfterCapture::Clipboard => SKIP_EDITOR,
+        };
+        data[9] |= match self.theme {
+            Theme::System => 0,
+            Theme::Light => LIGHT_THEME,
+            Theme::Dark => DARK_THEME,
+        };
         // Shortcut bytes are persisted as tool IDs.
         data[10] = TOOLS
             .iter()
             .find_map(|&(tool, key, ..)| (tool == self.default_tool).then_some(key))
             .unwrap_or_default();
         data[11..15].copy_from_slice(&self.custom_color.unwrap_or(u32::MAX).to_le_bytes());
+        data[15..19].copy_from_slice(&self.preview_ms.to_le_bytes());
         data
     }
 
@@ -198,6 +233,11 @@ impl Settings {
             .get(11..15)
             .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
             .filter(|&rgb| rgb <= RGB_MAX);
+        let preview_ms = data
+            .get(15..19)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+            .filter(|ms| (1..=MAX_PREVIEW_MS).contains(ms))
+            .unwrap_or(DEFAULT_PREVIEW_MS);
         Self {
             lang: if data[0] == 1 {
                 Language::Korean
@@ -211,9 +251,21 @@ impl Settings {
             },
             startup: false,
             show_tray: flags & HIDE_TRAY == 0,
-            open_after_capture: flags & SKIP_EDITOR == 0,
+            after_capture: if flags & SKIP_EDITOR == 0 {
+                AfterCapture::Editor
+            } else if flags & SHOW_PREVIEW != 0 {
+                AfterCapture::Preview
+            } else {
+                AfterCapture::Clipboard
+            },
             default_tool,
             custom_color,
+            theme: match flags & (LIGHT_THEME | DARK_THEME) {
+                LIGHT_THEME => Theme::Light,
+                DARK_THEME => Theme::Dark,
+                _ => Theme::System,
+            },
+            preview_ms,
         }
     }
 }
@@ -313,24 +365,25 @@ mod tests {
     use windows::{Win32::System::Registry::RegDeleteTreeW, core::HSTRING};
 
     #[test]
-    fn opening_the_editor_is_independent_of_tray_visibility() {
+    fn after_capture_modes_round_trip_independently_of_tray_visibility() {
+        assert_eq!(
+            Settings::decode_preferences(&[]).after_capture,
+            AfterCapture::Preview
+        );
         for show_tray in [false, true] {
-            let existing = Settings {
-                show_tray,
-                ..Settings::default()
-            };
-            assert!(existing.open_after_capture);
-            // v0.1.0 stored just a single inverted tray flag.
-            assert_eq!(existing.encode_preferences()[9], u8::from(!show_tray));
-            for open_after_capture in [false, true] {
+            for (after_capture, flags) in [
+                (AfterCapture::Editor, 0),
+                (AfterCapture::Preview, SKIP_EDITOR | SHOW_PREVIEW),
+                (AfterCapture::Clipboard, SKIP_EDITOR),
+            ] {
                 let settings = Settings {
-                    open_after_capture,
-                    ..existing
+                    show_tray,
+                    after_capture,
+                    ..Settings::default()
                 };
-                assert_eq!(
-                    Settings::decode_preferences(&settings.encode_preferences()),
-                    settings
-                );
+                let data = settings.encode_preferences();
+                assert_eq!(data[9], u8::from(!show_tray) | flags);
+                assert_eq!(Settings::decode_preferences(&data), settings);
             }
         }
     }
@@ -353,21 +406,42 @@ mod tests {
 
     #[test]
     fn legacy_preferences_keep_existing_values() {
-        let data = [1, 2, 0, 0, 0, b'K', 0, 0, 0, HIDE_TRAY | SKIP_EDITOR];
+        let mut data = [1, 2, 0, 0, 0, b'K', 0, 0, 0, 0, b'Q', 0x56, 0x34, 0x12, 0];
         let settings = Settings {
             lang: Language::Korean,
             hotkey: Hotkey {
                 modifiers: 2,
                 key: u32::from(b'K'),
             },
+            after_capture: AfterCapture::Editor,
             ..Settings::default()
         };
         assert_eq!(Settings::decode_preferences(&data[..9]), settings);
+        for (after_capture, flags) in [(AfterCapture::Editor, 0), (AfterCapture::Clipboard, 2)] {
+            data[9] = HIDE_TRAY | flags;
+            let settings = Settings {
+                show_tray: false,
+                after_capture,
+                ..settings
+            };
+            assert_eq!(Settings::decode_preferences(&data[..10]), settings);
+            assert_eq!(
+                Settings::decode_preferences(&data),
+                Settings {
+                    default_tool: Tool::Arrow,
+                    custom_color: Some(0x123456),
+                    ..settings
+                }
+            );
+        }
+        data[9] = HIDE_TRAY | SKIP_EDITOR | SHOW_PREVIEW;
         assert_eq!(
             Settings::decode_preferences(&data),
             Settings {
                 show_tray: false,
-                open_after_capture: false,
+                after_capture: AfterCapture::Preview,
+                default_tool: Tool::Arrow,
+                custom_color: Some(0x123456),
                 ..settings
             }
         );
@@ -382,7 +456,7 @@ mod tests {
             ..Settings::default()
         };
         let mut data = settings.encode_preferences();
-        for size in 11..PREFERENCES_SIZE {
+        for size in 11..15 {
             assert_eq!(
                 Settings::decode_preferences(&data[..size]),
                 Settings {
@@ -402,6 +476,70 @@ mod tests {
             Settings::decode_preferences(&data),
             Settings {
                 custom_color: None,
+                ..settings
+            }
+        );
+    }
+
+    #[test]
+    fn theme_and_preview_duration_round_trip() {
+        let defaults = Settings::default();
+        assert_eq!(
+            (defaults.theme, defaults.preview_ms),
+            (Theme::System, 4_000)
+        );
+        for theme in [Theme::System, Theme::Light, Theme::Dark] {
+            for preview_ms in [1, 4_000, 12_345, MAX_PREVIEW_MS] {
+                let settings = Settings {
+                    show_tray: false,
+                    default_tool: Tool::Text,
+                    custom_color: Some(0x00cafe),
+                    theme,
+                    preview_ms,
+                    ..defaults
+                };
+                assert_eq!(
+                    Settings::decode_preferences(&settings.encode_preferences()),
+                    settings
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_theme_or_preview_duration_falls_back_individually() {
+        let defaults = Settings {
+            theme: Theme::Dark,
+            ..Settings::default()
+        };
+        let settings = Settings {
+            preview_ms: 12_345,
+            ..defaults
+        };
+        let mut data = settings.encode_preferences();
+        for size in 16..PREFERENCES_SIZE {
+            assert_eq!(Settings::decode_preferences(&data[..size]), defaults);
+        }
+        for preview_ms in [0, MAX_PREVIEW_MS + 1, u32::MAX] {
+            let invalid = Settings {
+                preview_ms,
+                ..settings
+            };
+            assert_eq!(
+                Settings::decode_preferences(&invalid.encode_preferences()),
+                defaults
+            );
+            assert!(
+                invalid
+                    .save_to(invalid, PCWSTR::null(), PCWSTR::null())
+                    .is_err()
+            );
+        }
+        data[9] |= LIGHT_THEME;
+        assert_eq!(
+            Settings::decode_preferences(&data),
+            Settings {
+                theme: Theme::System,
                 ..settings
             }
         );
@@ -454,6 +592,7 @@ mod tests {
                 modifiers: 2,
                 key: u32::from(b'K'),
             },
+            after_capture: AfterCapture::Editor,
             ..defaults
         };
         let key = create_key(preferences, KEY_SET_VALUE).unwrap();
@@ -477,13 +616,21 @@ mod tests {
         };
         hidden.save_to(legacy, preferences, run).unwrap();
         assert_eq!(Settings::load_from(preferences, run).unwrap(), hidden);
-        let quiet = Settings {
-            open_after_capture: false,
-            default_tool: Tool::Oval,
-            custom_color: Some(0x275da1),
+        let preview = Settings {
+            after_capture: AfterCapture::Preview,
+            theme: Theme::Dark,
+            preview_ms: 1_500,
             ..hidden
         };
-        quiet.save_to(hidden, preferences, run).unwrap();
+        preview.save_to(hidden, preferences, run).unwrap();
+        assert_eq!(Settings::load_from(preferences, run).unwrap(), preview);
+        let quiet = Settings {
+            after_capture: AfterCapture::Clipboard,
+            default_tool: Tool::Oval,
+            custom_color: Some(0x275da1),
+            ..preview
+        };
+        quiet.save_to(preview, preferences, run).unwrap();
         assert_eq!(Settings::load_from(preferences, run).unwrap(), quiet);
         let chosen = Settings {
             startup: true,

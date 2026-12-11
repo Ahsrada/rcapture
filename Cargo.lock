@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "rcapture"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "windows",
  "windows-numerics",

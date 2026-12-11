@@ -19,8 +19,11 @@ use windows::{
         Graphics::{Dwm::DwmFlush, Gdi::*},
         System::{Com::*, LibraryLoader::GetModuleHandleW, SystemInformation::OSVERSIONINFOW},
         UI::{
-            Controls::Dialogs::{
-                CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, CommDlgExtendedError,
+            Controls::{
+                Dialogs::{
+                    CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, CommDlgExtendedError,
+                },
+                WM_MOUSELEAVE,
             },
             HiDpi::*,
             Input::{Ime::ImmGetVirtualKey, KeyboardAndMouse::*},
@@ -28,19 +31,20 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{Error, HSTRING, Result, w},
+    core::{Error, HSTRING, PCWSTR, Result, w},
 };
 
 use bitmap::Bitmap;
 use capture::{Button, Capture, Mode};
 use editor::{Action, Editor};
-use settings::{Language, Settings};
+use settings::{AfterCapture, Language, Settings};
 use shortcut::Shortcut;
 use ui::RectExt;
 
 const TRAY: u32 = WM_APP + 1;
 const SHOW_EDITOR: u32 = WM_APP + 2;
 const CLEAR_NOTICE: usize = 1;
+const EDITOR_CLASS: PCWSTR = w!("RCapture.Editor");
 
 enum CaptureEnd {
     Cancel,
@@ -59,6 +63,7 @@ struct App {
     shortcut: Option<Shortcut>,
     shortcut_label: Option<String>,
     capture: Option<Capture>,
+    preview: Option<ui::Preview>,
     editor: Editor,
 }
 
@@ -99,7 +104,7 @@ fn main() {
 fn run() -> Result<()> {
     unsafe {
         let start_hidden = std::env::args_os().skip(1).any(|arg| arg == "--tray");
-        if let Ok(existing) = FindWindowW(w!("RCapture.Editor"), w!("RCapture")) {
+        if let Ok(existing) = FindWindowW(EDITOR_CLASS, w!("RCapture")) {
             if !start_hidden {
                 PostMessageW(Some(existing), SHOW_EDITOR, WPARAM(0), LPARAM(0))?;
             }
@@ -118,7 +123,7 @@ fn run() -> Result<()> {
             hIcon: *icon,
             hIconSm: *small_icon,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: w!("RCapture.Editor"),
+            lpszClassName: EDITOR_CLASS,
             lpfnWndProc: Some(window_proc),
             style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
             ..Default::default()
@@ -160,6 +165,7 @@ fn run() -> Result<()> {
         let mut editor = Editor::new(window)?;
         let input = editor.input;
         editor.lang = settings.lang;
+        editor.set_theme(settings.theme);
         let shortcut = Shortcut::install(window, settings.hotkey, 1);
         let shortcut_label = shortcut.as_ref().map(|_| settings.hotkey.to_string());
         let mut tray = NOTIFYICONDATAW {
@@ -187,6 +193,7 @@ fn run() -> Result<()> {
             shortcut,
             shortcut_label,
             capture: None,
+            preview: None,
             editor,
         }));
         if show_editor {
@@ -219,6 +226,7 @@ fn run() -> Result<()> {
             DispatchMessageW(&msg);
         }
         if let Some(app) = APP.take() {
+            drop(app.preview);
             drop(app.shortcut);
             if app.tray_active {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &app.tray);
@@ -291,6 +299,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     if msg == WM_ERASEBKGND {
         return LRESULT(1);
     }
+    if msg == WM_CTLCOLOREDIT
+        && let Some(palette) = APP.with(|cell| {
+            let state = cell.try_borrow().ok()?;
+            let app = state.as_ref()?;
+            (hwnd == app.window && lp.0 == app.editor.input.0 as isize)
+                .then_some(app.editor.palette)
+        })
+    {
+        unsafe {
+            let dc = HDC(wp.0 as _);
+            SetTextColor(dc, ui::rgb(palette.ink));
+            SetBkColor(dc, ui::rgb(palette.surface));
+            SetDCBrushColor(dc, ui::rgb(palette.surface));
+            return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+        }
+    }
     let handled = APP.with(|cell| {
         // Win32 can dispatch nested messages during a dialog or a focus change.
         let Ok(mut state) = cell.try_borrow_mut() else {
@@ -319,8 +343,10 @@ impl App {
         if self.capture.is_some() || self.editor.dragging() {
             return Ok(());
         }
+        self.preview = None;
         self.editor.finish_text(true)?;
         dialog::show(self, action)?;
+        self.editor.set_theme(self.settings.theme);
         refresh(self.window);
         Ok(())
     }
@@ -366,7 +392,8 @@ impl App {
         Ok(())
     }
 
-    fn show(&self) {
+    fn show(&mut self) {
+        self.preview = None;
         unsafe {
             let _ = ShowWindow(
                 self.window,
@@ -420,11 +447,15 @@ impl App {
             self.editor.finish_text(true)?;
             let editor_visible =
                 IsWindowVisible(self.window).as_bool() && !IsIconic(self.window).as_bool();
+            // A visible editor already requires a compositor flush in capture_screen.
+            if self.preview.take().is_some() && !editor_visible {
+                let _ = DwmFlush();
+            }
             let result = (|| {
                 let snapshot = self.capture_screen(editor_visible)?;
                 let (_, x, y) = snapshot;
                 let capture = Capture::new(snapshot, pointer, self.window, self.overlay);
-                capture.present(self.overlay, x, y, self.settings.lang)?;
+                capture.present(self.overlay, x, y, self.settings.lang, self.editor.palette)?;
                 self.capture = Some(capture);
                 let _ = SetForegroundWindow(self.overlay);
                 Ok(())
@@ -447,33 +478,46 @@ impl App {
         unsafe {
             let _ = ReleaseCapture();
         }
-        let open_editor = match end {
-            CaptureEnd::Cancel => false,
-            CaptureEnd::OpenEditor => true,
+        let captured_at = match end {
+            CaptureEnd::Cancel => None,
+            CaptureEnd::OpenEditor => {
+                self.show();
+                None
+            }
             CaptureEnd::Image(r) => {
+                let pointer = capture.guide.screen_point(capture.cursor);
                 self.editor
                     .load(capture.into_image(r), self.settings.default_tool);
-                self.settings.open_after_capture
+                if self.settings.after_capture == AfterCapture::Editor {
+                    self.show();
+                }
+                Some(pointer)
             }
         };
-        if open_editor {
-            self.show();
-        }
         unsafe {
             let _ = ShowWindow(self.overlay, SW_HIDE);
         }
-        if matches!(end, CaptureEnd::Image(_)) && self.editor.act(Action::Copy).is_err() {
-            if !open_editor {
+        let Some(pointer) = captured_at else {
+            return;
+        };
+        // A fresh capture has no annotations. Publish it before preparing any UI.
+        if self.editor.base.copy(self.window).is_err() {
+            if self.settings.after_capture != AfterCapture::Editor {
                 self.show();
             }
             self.editor.notify(self.settings.lang.t(
                 "Copy failed. Press Ctrl+C to retry.",
                 "복사 실패 · Ctrl+C로 다시 시도하세요",
             ));
+        } else if self.settings.after_capture == AfterCapture::Preview {
+            self.editor.prepare_capture_preview();
+            self.preview =
+                ui::Preview::show(pointer, &self.editor.base, self.settings.preview_ms).ok();
         }
     }
 
     fn tray_menu(&mut self) -> Result<()> {
+        self.preview = None;
         unsafe {
             let menu = CreatePopupMenu()?;
             let lang = self.settings.lang;
@@ -541,6 +585,44 @@ impl App {
             x: lp.0 as i16 as i32,
             y: (lp.0 >> 16) as i16 as i32,
         };
+        if let Some(preview) = &mut self.preview
+            && hwnd == preview.hwnd
+        {
+            match msg {
+                WM_PAINT => preview.paint(
+                    self.editor.history_preview(0),
+                    self.icon,
+                    self.settings.lang,
+                    self.editor.palette,
+                ),
+                WM_MOUSEMOVE => preview.hover(p),
+                WM_MOUSELEAVE => {
+                    if !preview.resume() {
+                        self.preview = None;
+                    }
+                }
+                WM_TIMER => {
+                    if !preview.tick() {
+                        self.preview = None;
+                    }
+                }
+                WM_LBUTTONUP => {
+                    let open = !preview.close_button().contains(p);
+                    self.preview = None;
+                    if open {
+                        self.editor.finish_text(true)?;
+                        self.editor.act(Action::RestoreHistory(0))?;
+                        self.show();
+                    }
+                }
+                WM_CLOSE | WM_DISPLAYCHANGE | WM_DPICHANGED => self.preview = None,
+                _ => return Ok(false),
+            }
+            return Ok(true);
+        }
+        if hwnd != self.overlay && hwnd != self.window {
+            return Ok(false);
+        }
         if hwnd == self.overlay {
             let Some(c) = self.capture.as_mut() else {
                 return Ok(false);
@@ -558,7 +640,7 @@ impl App {
             };
             match msg {
                 WM_PAINT => ui::paint(hwnd, |dc, clip| {
-                    ui::overlay(dc, c, self.settings.lang, clip)
+                    ui::overlay(dc, c, self.settings.lang, self.editor.palette, clip)
                 }),
                 WM_SETCURSOR => ui::cursor(c.pointer_icon()),
                 WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
@@ -611,6 +693,18 @@ impl App {
         }
         let e = &mut self.editor;
         let action = match msg {
+            WM_SETTINGCHANGE | WM_THEMECHANGED
+                if self.settings.theme == settings::Theme::System =>
+            {
+                e.set_theme(self.settings.theme);
+                if let Some(preview) = &self.preview {
+                    refresh(preview.hwnd);
+                }
+                if self.capture.is_some() {
+                    refresh(self.overlay);
+                }
+                return Ok(false);
+            }
             WM_PAINT => {
                 let layout = e.layout();
                 let image_ok = e.render();
@@ -768,11 +862,19 @@ impl App {
             match action {
                 Action::Capture => self.start_capture()?,
                 Action::Settings | Action::Help => self.open_dialog(action)?,
+                Action::Save | Action::RemoveHistory(0) => {
+                    self.preview = None;
+                    self.editor.act(action)?;
+                }
                 Action::CustomColor => {
-                    let initial = self
-                        .editor
-                        .custom_swatch(self.settings.custom_color)
-                        .unwrap_or(self.editor.color);
+                    if msg != WM_LBUTTONDBLCLK
+                        && let Some(color) = self.settings.custom_color
+                    {
+                        self.editor.select_swatch(color);
+                        return Ok(true);
+                    }
+                    self.preview = None;
+                    let initial = self.settings.custom_color.unwrap_or(self.editor.color);
                     if let Some(color) = choose_color(hwnd, initial, self.settings.lang)? {
                         let next = Settings {
                             custom_color: Some(color),

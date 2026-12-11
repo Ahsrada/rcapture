@@ -160,7 +160,14 @@ impl Capture {
         }
     }
 
-    pub fn present(&self, hwnd: HWND, x: i32, y: i32, lang: Language) -> Result<()> {
+    pub fn present(
+        &self,
+        hwnd: HWND,
+        x: i32,
+        y: i32,
+        lang: Language,
+        palette: ui::Palette,
+    ) -> Result<()> {
         // Populate the redirected surface before exposing the first frame.
         unsafe {
             SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA)?;
@@ -177,7 +184,7 @@ impl Capture {
             if dc.is_invalid() {
                 return Err(E_FAIL.into());
             }
-            ui::overlay(dc, self, lang, self.bounds());
+            ui::overlay(dc, self, lang, palette, self.bounds());
             let flushed = GdiFlush();
             ReleaseDC(Some(hwnd), dc);
             flushed.ok()?;
