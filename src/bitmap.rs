@@ -157,6 +157,39 @@ impl Bitmap {
         }
     }
 
+    // Average a bounded number of samples so thin strokes survive the reduction.
+    pub fn thumbnail(&self) -> Self {
+        let step = self.width.max(self.height).div_ceil(160).max(1);
+        let width = self.width.div_ceil(step);
+        let height = self.height.div_ceil(step);
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        let stride = self.width as usize;
+        let source = self.pixels.as_chunks::<4>().0;
+        let sample = step.div_ceil(4) as usize;
+        for y in (0..self.height).step_by(step as usize) {
+            for x in (0..self.width).step_by(step as usize) {
+                let mut sum = [0u16; 3];
+                let mut count = 0;
+                for row in (y..(y + step).min(self.height)).step_by(sample) {
+                    for col in (x..(x + step).min(self.width)).step_by(sample) {
+                        let p = source[row as usize * stride + col as usize];
+                        for c in 0..3 {
+                            sum[c] += u16::from(p[c]);
+                        }
+                        count += 1;
+                    }
+                }
+                pixels.extend_from_slice(&sum.map(|v| (v / count) as u8));
+                pixels.push(255);
+            }
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
     fn clipboard_data(&self) -> Result<Owned<HGLOBAL>> {
         self.validate()?;
         unsafe {
@@ -371,6 +404,21 @@ impl Drop for Apartment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_keeps_thin_lines_and_partial_edge_blocks() {
+        let mut bitmap = Bitmap {
+            width: 641,
+            height: 11,
+            pixels: vec![255; 641 * 11 * 4],
+        };
+        bitmap.pixels[2 * 641 * 4..3 * 641 * 4].fill(0);
+        let small = bitmap.thumbnail();
+        assert_eq!((small.width, small.height), (129, 3));
+        assert!(small.pixels[0] > 0 && small.pixels[0] < 255);
+        assert_eq!(small.pixels.len(), 129 * 3 * 4);
+        assert_eq!(small.pixels.last(), Some(&255));
+    }
 
     #[test]
     fn writes_cropped_png_over_existing_file() -> Result<()> {

@@ -1,20 +1,23 @@
 #![windows_subsystem = "windows"]
 
 mod bitmap;
+mod capture;
 mod dialog;
 mod editor;
 mod model;
 mod render;
 mod settings;
 mod shortcut;
+mod targets;
 mod ui;
 
 use std::cell::RefCell;
 use windows::{
+    Wdk::System::SystemServices::RtlGetVersion,
     Win32::{
         Foundation::*,
         Graphics::{Dwm::DwmFlush, Gdi::*},
-        System::{Com::*, LibraryLoader::GetModuleHandleW},
+        System::{Com::*, LibraryLoader::GetModuleHandleW, SystemInformation::OSVERSIONINFOW},
         UI::{
             HiDpi::*,
             Input::{Ime::ImmGetVirtualKey, KeyboardAndMouse::*},
@@ -26,6 +29,7 @@ use windows::{
 };
 
 use bitmap::Bitmap;
+use capture::{Capture, Mode};
 use editor::{Action, Editor};
 use settings::{Language, Settings};
 use shortcut::Shortcut;
@@ -35,16 +39,10 @@ const TRAY: u32 = WM_APP + 1;
 const SHOW_EDITOR: u32 = WM_APP + 2;
 const CLEAR_NOTICE: usize = 1;
 
-struct Capture {
-    screen: Bitmap,
-    origin: Option<POINT>,
-    cursor: POINT,
-    restore: SHOW_WINDOW_CMD,
-}
-
 struct App {
     window: HWND,
     overlay: HWND,
+    icon: HICON,
     tray: NOTIFYICONDATAW,
     tray_active: bool,
     taskbar_created: u32,
@@ -103,17 +101,20 @@ fn run() -> Result<()> {
             Settings::default()
         });
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
-        let icon = ui::app_icon(instance)?;
-        let class = WNDCLASSW {
+        let icon = ui::app_icon(instance, GetSystemMetrics(SM_CXICON))?;
+        let small_icon = ui::app_icon(instance, GetSystemMetrics(SM_CXSMICON))?;
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             hInstance: instance,
-            hIcon: icon,
+            hIcon: *icon,
+            hIconSm: *small_icon,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: w!("RCapture.Editor"),
             lpfnWndProc: Some(window_proc),
             style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
             ..Default::default()
         };
-        if RegisterClassW(&class) == 0 {
+        if RegisterClassExW(&class) == 0 {
             return Err(Error::from_thread());
         }
         let dpi = GetDpiForSystem() as i32;
@@ -134,7 +135,7 @@ fn run() -> Result<()> {
             None,
         )?;
         let overlay = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             class.lpszClassName,
             &HSTRING::from(overlay_title(settings.lang)),
             WS_POPUP,
@@ -158,7 +159,7 @@ fn run() -> Result<()> {
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: TRAY,
-            hIcon: icon,
+            hIcon: *small_icon,
             ..Default::default()
         };
         set_tip(&mut tray, settings.lang, shortcut_label.as_deref());
@@ -167,6 +168,7 @@ fn run() -> Result<()> {
         APP.set(Some(App {
             window,
             overlay,
+            icon: *icon,
             tray,
             tray_active,
             taskbar_created,
@@ -200,7 +202,7 @@ fn run() -> Result<()> {
                 });
                 continue;
             }
-            if msg.message == WM_KEYDOWN && msg.hwnd == window {
+            if msg.message == WM_KEYDOWN && (msg.hwnd == window || msg.hwnd == overlay) {
                 msg.wParam.0 = editor_key(&msg);
             } else {
                 let _ = TranslateMessage(&msg);
@@ -214,13 +216,12 @@ fn run() -> Result<()> {
             }
             let _ = DestroyWindow(overlay);
             let _ = DestroyWindow(window);
-            let _ = DestroyIcon(icon);
         }
     }
     Ok(())
 }
 
-// Only the canvas uses shortcuts. Leave the text field's IME messages intact.
+// Normalize shortcuts for the editor and capture overlay, never the text field.
 fn editor_key(msg: &MSG) -> usize {
     if msg.wParam.0 != VK_PROCESSKEY.0 as usize {
         return msg.wParam.0;
@@ -235,7 +236,7 @@ fn editor_key(msg: &MSG) -> usize {
 }
 
 fn overlay_title(lang: Language) -> &'static str {
-    lang.t("RCapture · Select a region", "RCapture 영역 선택")
+    lang.t("RCapture · Capture", "RCapture 화면 캡처")
 }
 
 fn set_tip(tray: &mut NOTIFYICONDATAW, lang: Language, shortcut: Option<&str>) {
@@ -350,15 +351,40 @@ impl App {
         }
     }
 
+    fn capture_screen(&self, restore: SHOW_WINDOW_CMD) -> Result<(Bitmap, i32, i32)> {
+        if restore != SW_SHOW {
+            return Bitmap::capture();
+        }
+        unsafe {
+            // Older builds interpret EXCLUDEFROMCAPTURE as a black rectangle.
+            let mut os = OSVERSIONINFOW {
+                dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+                ..Default::default()
+            };
+            if RtlGetVersion(&mut os).is_ok()
+                && os.dwBuildNumber >= 19041
+                && SetWindowDisplayAffinity(self.window, WDA_EXCLUDEFROMCAPTURE).is_ok()
+            {
+                let result = DwmFlush().and_then(|_| Bitmap::capture());
+                SetWindowDisplayAffinity(self.window, WDA_NONE)?;
+                if result.is_ok() {
+                    return result;
+                }
+            }
+            let _ = ShowWindow(self.window, SW_HIDE);
+            let _ = DwmFlush();
+            Bitmap::capture()
+        }
+    }
+
     fn start_capture(&mut self) -> Result<()> {
         if self.capture.is_some() || self.editor.dragging() {
             return Ok(());
         }
-        self.editor.finish_text(true)?;
-        if !self.editor.may_discard()? {
-            return Ok(());
-        }
         unsafe {
+            let mut pointer = POINT::default();
+            let _ = GetCursorPos(&mut pointer);
+            self.editor.finish_text(true)?;
             let restore = if !IsWindowVisible(self.window).as_bool() {
                 SW_HIDE
             } else if IsIconic(self.window).as_bool() {
@@ -366,59 +392,63 @@ impl App {
             } else {
                 SW_SHOW
             };
-            let _ = ShowWindow(self.window, SW_HIDE);
-            let _ = DwmFlush();
             let result = (|| {
-                let (screen, x, y) = Bitmap::capture()?;
-                let (w, h) = (screen.width as i32, screen.height as i32);
-                self.capture = Some(Capture {
-                    screen,
-                    origin: None,
-                    cursor: POINT::default(),
-                    restore,
-                });
-                SetWindowPos(self.overlay, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW)?;
+                let snapshot = self.capture_screen(restore)?;
+                let (_, x, y) = snapshot;
+                let capture = Capture::new(snapshot, pointer, restore, self.window, self.overlay);
+                capture.present(self.overlay, x, y, self.settings.lang)?;
+                self.capture = Some(capture);
                 let _ = SetForegroundWindow(self.overlay);
-                refresh(self.overlay);
                 Ok(())
             })();
             if result.is_err() {
-                self.capture = None;
-                self.show();
+                let _ = ShowWindow(self.overlay, SW_HIDE);
+                if restore == SW_SHOW {
+                    self.show();
+                }
             }
             result
         }
     }
 
-    fn finish_capture(&mut self, commit: bool) {
+    fn finish_capture(&mut self, region: Option<RECT>) {
         let Some(capture) = self.capture.take() else {
             return;
         };
         unsafe {
             let _ = ReleaseCapture();
+        }
+        let restore = capture.restore;
+        let display = if let Some(r) = region {
+            self.editor.load(capture.into_image(r));
+            if self.settings.open_after_capture {
+                SW_SHOW
+            } else if self.tray_active {
+                SW_HIDE
+            } else {
+                SW_SHOWMINNOACTIVE
+            }
+        } else if restore == SW_HIDE && !self.tray_active {
+            SW_SHOW
+        } else {
+            restore
+        };
+        // Put the editor in its final state before uncovering the desktop.
+        if display == SW_SHOW {
+            self.show();
+        } else {
+            unsafe {
+                let _ = ShowWindow(self.window, display);
+            }
+        }
+        unsafe {
             let _ = ShowWindow(self.overlay, SW_HIDE);
         }
-        if commit && let Some(r) = capture.region() {
-            self.editor.load(capture.screen.crop(
-                r.left as _,
-                r.top as _,
-                r.width() as _,
-                r.height() as _,
+        if region.is_some() && self.editor.act(Action::Copy).is_err() {
+            self.editor.notify(self.settings.lang.t(
+                "Copy failed. Press Ctrl+C to retry.",
+                "복사 실패 · Ctrl+C로 다시 시도하세요",
             ));
-            drop(capture.screen);
-            self.show();
-            if self.editor.act(Action::Copy).is_err() {
-                self.editor.notify(self.settings.lang.t(
-                    "Copy failed. Press Ctrl+C to retry.",
-                    "복사 실패 · Ctrl+C로 다시 시도하세요",
-                ));
-            }
-        } else if capture.restore == SW_SHOWMINNOACTIVE {
-            unsafe {
-                let _ = ShowWindow(self.window, SW_SHOWMINNOACTIVE);
-            }
-        } else if capture.restore == SW_SHOW || !self.tray_active {
-            self.show();
         }
     }
 
@@ -494,29 +524,50 @@ impl App {
             let Some(c) = self.capture.as_mut() else {
                 return Ok(false);
             };
+            let shift = || unsafe { GetKeyState(VK_SHIFT.0.into()) < 0 };
+            let key = VIRTUAL_KEY(wp.0 as u16);
             match msg {
-                WM_PAINT => ui::paint(hwnd, |dc, _| ui::overlay(dc, c, hwnd, self.settings.lang)),
-                WM_SETCURSOR => ui::cursor(IDC_CROSS),
-                WM_LBUTTONDOWN => {
-                    c.origin = Some(p);
-                    c.cursor = p;
-                    unsafe {
-                        SetCapture(hwnd);
+                WM_PAINT => ui::paint(hwnd, |dc, _| ui::overlay(dc, c, self.settings.lang)),
+                WM_SETCURSOR => ui::cursor(c.pointer_icon()),
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                    if c.down(p, shift()) {
+                        unsafe {
+                            SetCapture(hwnd);
+                        }
                     }
                     refresh(hwnd);
                 }
-                WM_MOUSEMOVE | WM_LBUTTONUP if c.origin.is_some() => {
-                    c.cursor = p;
-                    if msg == WM_LBUTTONUP {
-                        self.finish_capture(true);
-                    } else {
+                WM_MOUSEMOVE => {
+                    if c.update(p, shift()) {
+                        refresh(hwnd);
+                    }
+                    ui::cursor(c.pointer_icon());
+                }
+                WM_LBUTTONUP if c.origin.is_some() => {
+                    c.update(p, shift());
+                    let region = c.region;
+                    self.finish_capture(region);
+                }
+                WM_KEYDOWN if key == VK_RETURN && shift() => {
+                    let all = c.bounds();
+                    self.finish_capture(Some(all));
+                }
+                WM_KEYDOWN if key == VK_ESCAPE => self.finish_capture(None),
+                WM_KEYDOWN | WM_KEYUP if key == VK_SHIFT => {
+                    if c.update(c.cursor, msg == WM_KEYDOWN) {
                         refresh(hwnd);
                     }
                 }
-                WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => self.finish_capture(false),
+                WM_KEYDOWN => {
+                    if let Some(mode) = Mode::key(key) {
+                        c.set_mode(mode, shift());
+                        ui::cursor(c.pointer_icon());
+                        refresh(hwnd);
+                    }
+                }
                 WM_RBUTTONDOWN | WM_CLOSE | WM_CANCELMODE | WM_DISPLAYCHANGE
-                | WM_CAPTURECHANGED => self.finish_capture(false),
-                WM_ACTIVATEAPP if wp.0 == 0 => self.finish_capture(false),
+                | WM_CAPTURECHANGED => self.finish_capture(None),
+                WM_ACTIVATEAPP if wp.0 == 0 => self.finish_capture(None),
                 _ => return Ok(false),
             }
             return Ok(true);
@@ -531,7 +582,7 @@ impl App {
                         dc,
                         &layout,
                         e,
-                        self.tray.hIcon,
+                        self.icon,
                         self.shortcut_label.as_deref(),
                         self.tray_active,
                     )
@@ -686,40 +737,4 @@ impl App {
         }
         Ok(true)
     }
-}
-
-impl Capture {
-    fn region(&self) -> Option<RECT> {
-        let a = self.origin?;
-        let x = self.cursor.x.clamp(0, self.screen.width as i32 - 1);
-        let y = self.cursor.y.clamp(0, self.screen.height as i32 - 1);
-        let r = RECT {
-            left: x.min(a.x),
-            top: y.min(a.y),
-            right: x.max(a.x) + 1,
-            bottom: y.max(a.y) + 1,
-        };
-        (r.width() >= 2 && r.height() >= 2).then_some(r)
-    }
-}
-
-#[test]
-fn reverse_drag_includes_both_screen_edges() {
-    let mut capture = Capture {
-        screen: Bitmap {
-            width: 120,
-            height: 80,
-            ..Default::default()
-        },
-        origin: Some(POINT { x: 119, y: 79 }),
-        cursor: POINT { x: -1, y: 0 },
-        restore: SW_HIDE,
-    };
-    let region = capture.region().unwrap();
-    assert_eq!(
-        (region.left, region.top, region.width(), region.height()),
-        (0, 0, 120, 80)
-    );
-    capture.cursor = capture.origin.unwrap();
-    assert!(capture.region().is_none());
 }

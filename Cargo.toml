@@ -1,6 +1,6 @@
 [package]
 name = "rcapture"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [[bin]]
@@ -13,6 +13,7 @@ windows-numerics = "0.3"
 [dependencies.windows]
 version = "0.62.2"
 features = [
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",

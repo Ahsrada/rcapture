@@ -6,7 +6,10 @@ use windows::Win32::{
         Direct2D::{Common::*, *},
         DirectWrite::*,
         Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-        Imaging::{CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory},
+        Imaging::{
+            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICImagingFactory,
+            WICBitmapCacheOnLoad,
+        },
     },
     System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
 };
@@ -15,6 +18,7 @@ use windows_numerics::Vector2;
 
 use crate::{
     Bitmap,
+    editor::Tool,
     model::{Kind, Mark, Point},
 };
 
@@ -35,6 +39,110 @@ impl Renderer {
                 dwrite: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
             })
         }
+    }
+
+    fn target(&self, bitmap: &IWICBitmap) -> Result<ID2D1RenderTarget> {
+        unsafe {
+            self.d2d.CreateWicBitmapRenderTarget(
+                bitmap,
+                &D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                },
+            )
+        }
+    }
+
+    pub fn tool_icon(&self, tool: Tool, scale: f32, fg: u32, bg: u32) -> Result<Bitmap> {
+        let center = (13.0 * scale).round();
+        let size = 2 * center as u32;
+        let p = |x: f32, y: f32| Vector2 {
+            X: center + x * scale,
+            Y: center + y * scale,
+        };
+        let width = 2.0 * scale;
+        let mut pixels = vec![0; (size * size * 4) as usize];
+        unsafe {
+            let bitmap = self.wic.CreateBitmap(
+                size,
+                size,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnLoad,
+            )?;
+            let target = self.target(&bitmap)?;
+            let ink = target.CreateSolidColorBrush(&color(fg), None)?;
+            let stroke = self.d2d.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            let line = |a, b| target.DrawLine(a, b, &ink, width, &stroke);
+            target.BeginDraw();
+            target.Clear(Some(&color(bg)));
+            match tool {
+                Tool::Arrow | Tool::Line => {
+                    line(p(-8., 8.), p(8., -8.));
+                    if tool == Tool::Arrow {
+                        line(p(-2., -8.), p(8., -8.));
+                        line(p(8., -8.), p(8., 2.));
+                    }
+                }
+                Tool::Select => {
+                    let points = [
+                        p(-6., -10.),
+                        p(-5., 8.),
+                        p(-1., 3.),
+                        p(4., 10.),
+                        p(7., 8.),
+                        p(2., 1.),
+                        p(9., 0.),
+                        p(-6., -10.),
+                    ];
+                    for pair in points.windows(2) {
+                        line(pair[0], pair[1]);
+                    }
+                }
+                Tool::Rect => target.DrawRectangle(
+                    &D2D_RECT_F {
+                        left: center - 10. * scale,
+                        top: center - 7. * scale,
+                        right: center + 10. * scale,
+                        bottom: center + 7. * scale,
+                    },
+                    &ink,
+                    width,
+                    &stroke,
+                ),
+                Tool::Oval => target.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: p(0., 0.),
+                        radiusX: 10. * scale,
+                        radiusY: 8. * scale,
+                    },
+                    &ink,
+                    width,
+                    &stroke,
+                ),
+                Tool::Text => unreachable!(),
+            }
+            target.EndDraw(None, None)?;
+            bitmap.CopyPixels(null(), size * 4, &mut pixels)?;
+        }
+        Ok(Bitmap {
+            width: size,
+            height: size,
+            pixels,
+        })
     }
 
     pub fn draw<'a>(
@@ -62,19 +170,7 @@ impl Renderer {
                     stride,
                     &base.pixels,
                 )?;
-                let target = self.d2d.CreateWicBitmapRenderTarget(
-                    &bitmap,
-                    &D2D1_RENDER_TARGET_PROPERTIES {
-                        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                        },
-                        dpiX: 96.0,
-                        dpiY: 96.0,
-                        ..Default::default()
-                    },
-                )?;
+                let target = self.target(&bitmap)?;
                 target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 let ink = target.CreateSolidColorBrush(&color(0), None)?;
                 let white = target.CreateSolidColorBrush(&color(0xffffff), None)?;

@@ -24,6 +24,8 @@ const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE: PCWSTR = w!("RCapture");
 const LEGACY_PREFERENCES_SIZE: usize = 9;
 const PREFERENCES_SIZE: usize = LEGACY_PREFERENCES_SIZE + 1;
+const HIDE_TRAY: u8 = 1;
+const SKIP_EDITOR: u8 = 2;
 const RUN_COMMAND_LIMIT: usize = 260;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,6 +50,7 @@ pub struct Settings {
     pub hotkey: Hotkey,
     pub startup: bool,
     pub show_tray: bool,
+    pub open_after_capture: bool,
 }
 
 impl Default for Settings {
@@ -57,6 +60,7 @@ impl Default for Settings {
             hotkey: Hotkey::default(),
             startup: false,
             show_tray: true,
+            open_after_capture: true,
         }
     }
 }
@@ -118,10 +122,8 @@ impl Settings {
 
     fn save_to(self, previous: Self, preferences_key: PCWSTR, run_key: PCWSTR) -> Result<()> {
         let startup_changed = self.startup != previous.startup;
-        if self.lang == previous.lang
-            && self.hotkey == previous.hotkey
-            && self.show_tray == previous.show_tray
-        {
+        let data = self.encode_preferences();
+        if data == previous.encode_preferences() {
             if startup_changed {
                 set_startup(run_key, self.startup)?;
             }
@@ -137,7 +139,6 @@ impl Settings {
         } else {
             None
         };
-        let data = self.encode_preferences();
         unsafe {
             RegSetValueExW(*key, PREFERENCES_VALUE, None, REG_BINARY, Some(&data)).ok()?;
         }
@@ -158,8 +159,13 @@ impl Settings {
         data[0] = u8::from(self.lang == Language::Korean);
         data[1..5].copy_from_slice(&self.hotkey.modifiers.to_le_bytes());
         data[5..9].copy_from_slice(&self.hotkey.key.to_le_bytes());
-        // A legacy value leaves this byte at zero, so the icon stays visible.
-        data[9] = u8::from(!self.show_tray);
+        // Older preferences have only the tray bit, or no flags byte at all.
+        if !self.show_tray {
+            data[9] |= HIDE_TRAY;
+        }
+        if !self.open_after_capture {
+            data[9] |= SKIP_EDITOR;
+        }
         data
     }
 
@@ -180,7 +186,8 @@ impl Settings {
                 Hotkey::default()
             },
             startup: false,
-            show_tray: data[9] != 1,
+            show_tray: data[9] & HIDE_TRAY == 0,
+            open_after_capture: data[9] & SKIP_EDITOR == 0,
         }
     }
 }
@@ -280,6 +287,29 @@ mod tests {
     use windows::{Win32::System::Registry::RegDeleteTreeW, core::HSTRING};
 
     #[test]
+    fn opening_the_editor_is_independent_of_tray_visibility() {
+        for show_tray in [false, true] {
+            let existing = Settings {
+                show_tray,
+                ..Settings::default()
+            };
+            assert!(existing.open_after_capture);
+            // v0.1.0 stored just a single inverted tray flag.
+            assert_eq!(existing.encode_preferences()[9], u8::from(!show_tray));
+            for open_after_capture in [false, true] {
+                let settings = Settings {
+                    open_after_capture,
+                    ..existing
+                };
+                assert_eq!(
+                    Settings::decode_preferences(settings.encode_preferences()),
+                    settings
+                );
+            }
+        }
+    }
+
+    #[test]
     fn startup_command_quotes_unicode_paths_and_checks_length() {
         let exe = Path::new(r"C:\Program Files\캡처\RCapture.exe");
         let expected: Vec<_> = "\"C:\\Program Files\\캡처\\RCapture.exe\" --tray\0"
@@ -349,11 +379,17 @@ mod tests {
         };
         hidden.save_to(legacy, preferences, run).unwrap();
         assert_eq!(Settings::load_from(preferences, run).unwrap(), hidden);
-        let chosen = Settings {
-            startup: true,
+        let quiet = Settings {
+            open_after_capture: false,
             ..hidden
         };
-        chosen.save_to(hidden, preferences, run).unwrap();
+        quiet.save_to(hidden, preferences, run).unwrap();
+        assert_eq!(Settings::load_from(preferences, run).unwrap(), quiet);
+        let chosen = Settings {
+            startup: true,
+            ..quiet
+        };
+        chosen.save_to(quiet, preferences, run).unwrap();
         assert_eq!(Settings::load_from(preferences, run).unwrap(), chosen);
         let disabled = Settings {
             startup: false,

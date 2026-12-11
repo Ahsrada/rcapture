@@ -36,6 +36,7 @@ const PREVIEW: i32 = 14;
 const SHORTCUT_LABEL: i32 = 15;
 const LANGUAGE_LABEL: i32 = 16;
 const SHOW_TRAY: i32 = 17;
+const OPEN_AFTER_CAPTURE: i32 = 18;
 const FIRST_MOD: i32 = 20;
 
 // An empty Win32 dialog template has three zero words for menu, class and title.
@@ -131,7 +132,7 @@ impl Dialog<'_> {
             let mut client = RECT::default();
             GetWindowRect(hwnd, &mut outer)?;
             GetClientRect(hwnd, &mut client)?;
-            let (w, h) = if self.help { (632, 442) } else { (468, 329) };
+            let (w, h) = if self.help { (650, 442) } else { (468, 365) };
             let width = px(w) + outer.right - outer.left - client.right;
             let height = px(h) + outer.bottom - outer.top - client.bottom;
             SetWindowPos(
@@ -179,66 +180,110 @@ impl Dialog<'_> {
                 )?;
                 let heading =
                     |x, y, title| control(-1, w!("STATIC"), title, label, [x, y, 272, 24], true);
+                let row_height = 21;
                 let row = |x, y, key: &str, name: &str| -> Result<()> {
-                    control(-1, w!("STATIC"), key, label, [x, y, 134, 24], true)?;
-                    control(-1, w!("STATIC"), name, label, [x + 138, y, 150, 24], false)
+                    control(-1, w!("STATIC"), key, label, [x, y, 150, row_height], true)?;
+                    control(
+                        -1,
+                        w!("STATIC"),
+                        name,
+                        label,
+                        [x + 154, y, 146, row_height],
+                        false,
+                    )
                 };
-                heading(24, 18, lang.t("Tools", "도구"))?;
-                for (i, (_, key, en, ko)) in TOOLS.iter().enumerate() {
-                    row(
-                        24,
-                        50 + i as i32 * 26,
-                        &char::from(*key).to_string(),
-                        lang.t(en, ko),
-                    )?;
-                }
-                row(
-                    24,
-                    206,
-                    lang.t("Shift + drag", "Shift + 드래그"),
-                    lang.t("Square, circle, 45°", "정사각형, 원, 45°"),
-                )?;
-                heading(24, 244, lang.t("View", "보기"))?;
-                row(24, 276, "+  /  −", lang.t("Zoom in / out", "확대 / 축소"))?;
-                row(24, 302, "1", lang.t("Actual size", "원본 크기"))?;
-                row(
-                    24,
-                    328,
-                    lang.t("Wheel", "마우스 휠"),
-                    lang.t("Zoom at cursor", "커서 기준 확대·축소"),
-                )?;
-                row(
-                    24,
-                    354,
-                    lang.t("Space + drag", "Space + 드래그"),
-                    lang.t("Pan", "화면 이동"),
-                )?;
+                let rows = |x, y, items: &[(&str, &'static str, &'static str)]| -> Result<()> {
+                    for (i, &(key, en, ko)) in items.iter().enumerate() {
+                        row(x, y + i as i32 * row_height, key, lang.t(en, ko))?;
+                    }
+                    Ok(())
+                };
 
-                heading(326, 18, lang.t("Capture and edit", "캡처와 편집"))?;
+                heading(24, 16, lang.t("Start capture", "캡처 시작"))?;
                 let app = self.app.borrow();
                 let global = app
                     .shortcut_label
                     .as_deref()
                     .unwrap_or(lang.t("Unavailable", "사용 불가"));
-                for (i, (key, en, ko)) in [
-                    (global, "Global capture", "전역 캡처"),
-                    ("Ctrl+N", "New capture", "새 캡처"),
-                    ("Ctrl+C", "Copy image", "이미지 복사"),
-                    ("Ctrl+S", "Save PNG", "PNG 저장"),
-                    ("Ctrl+Z", "Undo", "실행 취소"),
-                    ("Ctrl+Y", "Redo", "다시 실행"),
-                    ("Ctrl+Shift+Z", "Redo", "다시 실행"),
-                    ("Delete", "Delete selection", "선택 항목 삭제"),
-                    ("Enter", "Confirm text", "텍스트 입력 완료"),
-                    ("Esc", "Cancel", "취소"),
-                    ("Ctrl+,", "Settings", "설정"),
-                    ("?  /  F1", "Keyboard shortcuts", "단축키 도움말"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    row(326, 50 + i as i32 * 28, key, lang.t(en, ko))?;
+                rows(
+                    24,
+                    40,
+                    &[
+                        (global, "Global capture", "전역 캡처"),
+                        ("Ctrl+N", "New capture", "새 캡처"),
+                    ],
+                )?;
+
+                heading(24, 90, lang.t("During capture", "캡처 중"))?;
+                rows(
+                    24,
+                    114,
+                    &[
+                        ("1", "Area (default)", "영역 (기본값)"),
+                        ("2", "Window client area", "창 내용 영역"),
+                        ("3", "Full screen", "전체 화면"),
+                        (
+                            lang.t("Shift + click", "Shift + 클릭"),
+                            "Title bar + frame",
+                            "제목 표시줄·테두리",
+                        ),
+                        ("Shift+Enter", "All monitors", "모든 모니터"),
+                        (
+                            lang.t("Esc / Right-click", "Esc / 우클릭"),
+                            "Cancel",
+                            "취소",
+                        ),
+                    ],
+                )?;
+
+                heading(24, 248, lang.t("Editor view", "편집기 보기"))?;
+                rows(
+                    24,
+                    272,
+                    &[
+                        ("+  /  −", "Zoom in / out", "확대 / 축소"),
+                        ("1", "Actual size", "원본 크기"),
+                        (
+                            lang.t("Wheel", "마우스 휠"),
+                            "Zoom at cursor",
+                            "커서 기준 확대·축소",
+                        ),
+                        (lang.t("Space + drag", "Space + 드래그"), "Pan", "화면 이동"),
+                    ],
+                )?;
+
+                heading(326, 16, lang.t("Tools", "도구"))?;
+                for (i, (_, key, en, ko)) in TOOLS.iter().enumerate() {
+                    row(
+                        326,
+                        40 + i as i32 * row_height,
+                        &char::from(*key).to_string(),
+                        lang.t(en, ko),
+                    )?;
                 }
+                row(
+                    326,
+                    40 + TOOLS.len() as i32 * row_height,
+                    lang.t("Shift + drag", "Shift + 드래그"),
+                    lang.t("Square, circle, 45°", "정사각형, 원, 45°"),
+                )?;
+
+                heading(326, 193, lang.t("Editor", "편집기"))?;
+                rows(
+                    326,
+                    217,
+                    &[
+                        ("Ctrl+C", "Copy image", "이미지 복사"),
+                        ("Ctrl+S", "Save PNG", "PNG 저장"),
+                        ("Ctrl+Z", "Undo", "실행 취소"),
+                        ("Ctrl+Y/Ctrl+Shift+Z", "Redo", "다시 실행"),
+                        ("Delete", "Delete selection", "선택 항목 삭제"),
+                        ("Enter", "Confirm text", "텍스트 입력 완료"),
+                        ("Esc", "Cancel", "취소"),
+                        ("Ctrl+,", "Settings", "설정"),
+                        ("?  /  F1", "Keyboard shortcuts", "단축키 도움말"),
+                    ],
+                )?;
                 control(
                     -1,
                     w!("STATIC"),
@@ -247,7 +292,7 @@ impl Dialog<'_> {
                         "텍스트 입력 중에는 편집 단축키가 작동하지 않습니다.",
                     ),
                     label,
-                    [24, 399, 470, 26],
+                    [24, 411, 470, row_height],
                     false,
                 )?;
                 return control(
@@ -255,7 +300,7 @@ impl Dialog<'_> {
                     w!("BUTTON"),
                     lang.t("Close", "닫기"),
                     WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                    [508, 392, 100, 34],
+                    [526, 406, 100, 30],
                     false,
                 );
             }
@@ -315,30 +360,20 @@ impl Dialog<'_> {
                 LANGUAGE,
                 usize::from(current.lang == Language::Korean),
             );
-            control(
-                STARTUP,
-                w!("BUTTON"),
-                "",
-                checkbox,
-                [24, 194, 420, 26],
-                false,
-            )?;
-            set_checked(hwnd, STARTUP, current.startup)?;
-            control(
-                SHOW_TRAY,
-                w!("BUTTON"),
-                "",
-                checkbox,
-                [24, 230, 420, 26],
-                false,
-            )?;
-            set_checked(hwnd, SHOW_TRAY, current.show_tray)?;
+            for (id, y, enabled) in [
+                (OPEN_AFTER_CAPTURE, 194, current.open_after_capture),
+                (STARTUP, 230, current.startup),
+                (SHOW_TRAY, 266, current.show_tray),
+            ] {
+                control(id, w!("BUTTON"), "", checkbox, [24, y, 420, 26], false)?;
+                set_checked(hwnd, id, enabled)?;
+            }
             control(
                 IDCANCEL.0,
                 w!("BUTTON"),
                 "",
                 WS_TABSTOP,
-                [234, 273, 100, 35],
+                [234, 309, 100, 35],
                 false,
             )?;
             control(
@@ -346,7 +381,7 @@ impl Dialog<'_> {
                 w!("BUTTON"),
                 "",
                 WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                [344, 273, 100, 35],
+                [344, 309, 100, 35],
                 false,
             )?;
             SendMessageW(hwnd, DM_SETDEFID, Some(WPARAM(IDOK.0 as usize)), None);
@@ -376,6 +411,7 @@ impl Dialog<'_> {
             hotkey,
             startup: checked(hwnd, STARTUP),
             show_tray: checked(hwnd, SHOW_TRAY),
+            open_after_capture: checked(hwnd, OPEN_AFTER_CAPTURE),
         };
         self.app.borrow_mut().apply_settings(next)?;
         unsafe { EndDialog(hwnd, IDOK.0 as isize) }
@@ -392,6 +428,11 @@ fn translate(hwnd: HWND, lang: Language) -> Result<()> {
             (SHORTCUT_LABEL, "Capture shortcut", "캡처 단축키"),
             (RESET, "Use default", "기본값 복원"),
             (LANGUAGE_LABEL, "Language", "언어"),
+            (
+                OPEN_AFTER_CAPTURE,
+                "Open editor after capture",
+                "캡처 후 편집기 열기",
+            ),
             (
                 STARTUP,
                 "Start RCapture when I sign in",

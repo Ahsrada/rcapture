@@ -4,7 +4,7 @@
 
 RCapture is a lightweight Windows screenshot editor inspired by Skitch. Capture part of your screen, point out what matters with arrows, shapes, and text, then paste the result into a chat or save it as a PNG.
 
-Built in Rust with native Windows APIs, RCapture runs from a single executable. Screenshots and edit history stay in memory while you work.
+Built in Rust with native Windows APIs, RCapture runs from a single executable.
 
 **[Download RCapture.exe for Windows x64](https://github.com/Ahsrada/rcapture/releases/latest/download/RCapture.exe)** · [Release notes](https://github.com/Ahsrada/rcapture/releases/latest)
 
@@ -12,12 +12,33 @@ Built in Rust with native Windows APIs, RCapture runs from a single executable. 
 
 ## Capture and annotate
 
-1. Run `RCapture.exe`. Press `Win+Shift+S` and drag to select an area. RCapture copies the selection to the clipboard immediately. Press `Esc` or right-click during selection to cancel without changing the clipboard.
-2. Pick a tool on the left and drag on the image. Hold `Shift` for squares, circles, or lines and arrows at 45° intervals. Drag a handle to resize a shape. Choose the color and stroke width at the bottom.
-3. Press `T` and click where you want text. Type in the field at the bottom to preview it on the image. Press `Enter` to finish or `Esc` to cancel. Drag the text to move it or double-click to edit it.
-4. After editing, press `Ctrl+C` to copy the annotated bitmap, then paste it with `Ctrl+V` in another app. Press `Ctrl+S` to save a PNG.
+Run `RCapture.exe` and press `Win+Shift+S`, or click **New capture** in the editor. The capture toolbar opens on the monitor under the pointer. Click a mode on the toolbar or press its shortcut.
 
-The clipboard and PNG contain a single, flattened image. You can keep editing individual annotations in RCapture until you replace the capture or exit.
+![Capture toolbar with Area, Window and Full screen modes](docs/capture.png)
+
+| Mode | How to capture |
+| --- | --- |
+| **Area** (`1`, default) | Drag to select an area. You can start dragging immediately and select across monitors. |
+| **Window** (`2`) | Point to a window and click when it is highlighted. RCapture captures the client area by default. Hold `Shift` as you click to include the title bar and frame. |
+| **Full screen** (`3`) | Point to a monitor and click when it is highlighted. |
+
+Window mode crops the desktop as it looked when capture started. Overlapping windows stay visible in the image. Custom title bars can be part of the client area.
+
+Press `Shift+Enter` to capture all monitors immediately in one image. RCapture copies the image to the clipboard as soon as you capture it. Press `Esc` or right-click to cancel and keep the current clipboard contents.
+
+1. Pick a tool on the left and drag on the image. Hold `Shift` for squares, circles, or lines and arrows at 45° intervals. Drag a handle to resize a shape. Choose the color and stroke width at the bottom. On first launch, RCapture selects the thinnest stroke width.
+2. Press `T` and click where you want text. Type in the field at the bottom to preview it on the image. Press `Enter` to finish or `Esc` to cancel. Drag the text to move it or double-click to edit it.
+3. After editing, press `Ctrl+C` to copy the annotated bitmap, then paste it with `Ctrl+V` in another app.
+
+## Capture history
+
+Below **Text** in the left toolbar, RCapture shows the open capture and up to two others, newest first. A red outline marks the open capture. To remove another capture, click the **X** in the upper-right corner of its thumbnail.
+
+Click a thumbnail to switch captures. The top thumbnail always opens the newest capture. Each capture keeps its edits, undo history, zoom level, and pan position.
+
+When you take a new capture, RCapture keeps the capture you had open without asking you to save it. If the list already has three captures, RCapture removes the oldest of the other two.
+
+History is cleared when you exit. RCapture only asks about unsaved edits in the open capture, so open each capture you want to keep and press `Ctrl+S` to save it as a PNG. The clipboard and PNG contain a single, flattened image.
 
 ## Zoom and pan
 
@@ -53,10 +74,11 @@ Open **Settings** in the top-right corner or right-click the tray icon and choos
 
 - **Capture shortcut** — While RCapture is running, the default `Win+Shift+S` opens RCapture instead of the Windows Snipping Tool. Choose another shortcut or exit RCapture to return it to Windows. Select **Use default** to restore the original shortcut. If a shortcut is unavailable, use `Ctrl+N` in the editor.
 - **Language** — Choose English (default) or 한국어.
+- **Open editor after capture** — On by default. Turn it off to copy the capture without opening the editor. Reopen the editor from the tray, or from the taskbar if the tray icon is off, to edit your latest capture.
 - **Start RCapture when I sign in** — Start in the tray at Windows sign-in, or minimized on the taskbar if the tray icon is off. This is off by default. If you move the executable, turn this option off and enable it again from the new location.
 - **Show icon in the system tray** — On by default. Turn it off to minimize to the taskbar and quit with **X**.
 
-With the tray icon on, closing or minimizing the window keeps RCapture running with your edits intact. Click the tray icon to reopen the editor. Right-click and choose **New capture** to capture an area or **Exit** to quit.
+With the tray icon on, closing or minimizing the window keeps RCapture running with your edits intact. Click the tray icon to reopen the editor. Right-click and choose **New capture** to open the capture toolbar or **Exit** to quit.
 
 If an elevated window such as Task Manager has focus, Windows may handle `Win+Shift+S` itself. Choose an available shortcut such as `Ctrl+Shift+1` in **Settings**, or use **New capture** from the tray.
 

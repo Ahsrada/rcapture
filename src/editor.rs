@@ -47,6 +47,8 @@ pub enum Action {
     ZoomIn,
     ZoomOut,
     ActualSize,
+    RestoreHistory(usize),
+    RemoveHistory(usize),
     Tool(Tool),
     Color(u32),
     Width(u8),
@@ -73,6 +75,17 @@ struct TextEdit {
     draft: Mark,
 }
 
+struct HistoryEntry {
+    base: Bitmap,
+    doc: Document,
+    preview: Bitmap,
+    zoom: u16,
+    focus: Point,
+    tool: Tool,
+    color: u32,
+    width: u8,
+}
+
 pub struct Editor {
     hwnd: HWND,
     pub input: HWND,
@@ -82,12 +95,17 @@ pub struct Editor {
     pub base: Bitmap,
     output: Bitmap,
     pub doc: Document,
+    history: Vec<HistoryEntry>,
+    active: usize,
+    preview: Bitmap,
     pub tool: Tool,
     pub color: u32,
     pub width: u8,
     pub hover: Option<Action>,
     pub notice: &'static str,
     renderer: Renderer,
+    icon_scale: f32,
+    icons: Vec<((Tool, u32, u32), Bitmap)>,
     dirty: bool,
     drag: Option<Drag>,
     zoom: u16,
@@ -124,12 +142,17 @@ impl Editor {
             base: Bitmap::default(),
             output: Bitmap::default(),
             doc: Document::default(),
+            history: Vec::new(),
+            active: 0,
+            preview: Bitmap::default(),
             tool: Tool::Arrow,
             color: ui::COLORS[0],
-            width: 6,
+            width: ui::WIDTHS[0],
             hover: None,
             notice: "",
             renderer: Renderer::new()?,
+            icon_scale: 0.0,
+            icons: Vec::new(),
             dirty: false,
             drag: None,
             zoom: 100,
@@ -141,15 +164,60 @@ impl Editor {
     }
 
     pub fn load(&mut self, base: Bitmap) {
+        // Always keep the work being edited, even if it is the oldest capture.
+        self.history.truncate(1);
+        self.store_current();
+        self.active = 0;
         self.base = base;
-        self.space_down = false;
-        self.actual_size();
-        self.output = Bitmap::default();
-        self.doc = Document::default();
-        self.dirty = false;
-        self.notice = "";
         self.tool = Tool::Arrow;
+        self.actual_size();
+        self.reset_after_switch();
+    }
+
+    // The open capture lives in the editor. Insert it back into its original
+    // slot before taking another one, so switching never reorders thumbnails.
+    fn store_current(&mut self) {
+        if self.base.width == 0 {
+            return;
+        }
+        if self.render().is_err() {
+            self.preview = self.base.thumbnail();
+        }
+        self.history.insert(
+            self.active.min(self.history.len()),
+            HistoryEntry {
+                base: std::mem::take(&mut self.base),
+                doc: std::mem::take(&mut self.doc),
+                preview: std::mem::take(&mut self.preview),
+                zoom: self.zoom,
+                focus: self.focus,
+                tool: self.tool,
+                color: self.color,
+                width: self.width,
+            },
+        );
+    }
+
+    fn reset_after_switch(&mut self) {
+        self.space_down = false;
+        self.wheel_delta = 0;
+        self.output = Bitmap::default();
+        self.dirty = !self.doc.marks.is_empty();
+        self.notice = "";
         self.hover = None;
+        refresh(self.hwnd);
+    }
+
+    fn stored_index(&self, slot: usize) -> usize {
+        slot - usize::from(slot > self.active)
+    }
+
+    pub fn history_preview(&self, slot: usize) -> &Bitmap {
+        if slot == self.active {
+            &self.preview
+        } else {
+            &self.history[self.stored_index(slot)].preview
+        }
     }
 
     pub fn dragging(&self) -> bool {
@@ -157,7 +225,14 @@ impl Editor {
     }
 
     pub fn layout(&self) -> Layout {
-        Layout::new(self.hwnd, &self.base, self.zoom, self.focus)
+        Layout::new(
+            self.hwnd,
+            &self.base,
+            self.zoom,
+            self.focus,
+            self.history.len() + usize::from(self.base.width != 0),
+            self.active,
+        )
     }
 
     fn actual_size(&mut self) {
@@ -167,7 +242,6 @@ impl Editor {
             x: self.base.width as f32 / 2.,
             y: self.base.height as f32 / 2.,
         };
-        refresh(self.hwnd);
     }
 
     // Keep this image point under the cursor as the scale or cursor changes.
@@ -252,6 +326,19 @@ impl Editor {
         }
     }
 
+    pub fn tool_icon(&mut self, tool: Tool, scale: f32, fg: u32, bg: u32) -> Result<&Bitmap> {
+        if self.icon_scale != scale {
+            self.icons.clear();
+            self.icon_scale = scale;
+        }
+        let key = (tool, fg, bg);
+        if let Some(i) = self.icons.iter().position(|(k, _)| *k == key) {
+            return Ok(&self.icons[i].1);
+        }
+        let icon = self.renderer.tool_icon(tool, scale, fg, bg)?;
+        Ok(&self.icons.push_mut((key, icon)).1)
+    }
+
     pub fn image(&self) -> &Bitmap {
         if (self.doc.marks.is_empty() && !self.editing_text()) || self.output.width == 0 {
             &self.base
@@ -281,8 +368,11 @@ impl Editor {
                 self.renderer
                     .draw(&self.base, &self.doc.marks, &mut self.output)?;
             }
-            self.dirty = false;
         }
+        if self.base.width != 0 && (self.preview.width == 0 || self.dirty && self.drag.is_none()) {
+            self.preview = self.image().thumbnail();
+        }
+        self.dirty = false;
         Ok(())
     }
 
@@ -338,9 +428,40 @@ impl Editor {
         }
         match action {
             Action::Capture | Action::Settings | Action::Help => unreachable!(),
+            Action::RestoreHistory(i) => {
+                if i == self.active {
+                    return Ok(());
+                }
+                self.store_current();
+                let entry = self.history.remove(i);
+                self.active = i;
+                self.base = entry.base;
+                self.doc = entry.doc;
+                self.preview = entry.preview;
+                self.zoom = entry.zoom;
+                self.focus = entry.focus;
+                self.tool = entry.tool;
+                self.color = entry.color;
+                self.width = entry.width;
+                self.reset_after_switch();
+                return Ok(());
+            }
+            Action::RemoveHistory(i) => {
+                if i == self.active {
+                    return Ok(());
+                }
+                self.history.remove(self.stored_index(i));
+                if i < self.active {
+                    self.active -= 1;
+                }
+                self.hover = None;
+                refresh(self.hwnd);
+                return Ok(());
+            }
             Action::ZoomIn | Action::ZoomOut | Action::ActualSize => {
                 if action == Action::ActualSize {
                     self.actual_size();
+                    refresh(self.hwnd);
                 } else {
                     self.zoom_by(if action == Action::ZoomIn { 1 } else { -1 }, None);
                 }
@@ -564,7 +685,15 @@ impl Editor {
         }
         let had_text = self.editing_text();
         let button = l.action(p, had_text);
-        if matches!(button, Some(Action::FinishText(_))) {
+        if button == Some(Action::RestoreHistory(self.active))
+            || double && matches!(button, Some(Action::RemoveHistory(_)))
+        {
+            return Ok(None);
+        }
+        if matches!(
+            button,
+            Some(Action::FinishText(_) | Action::RemoveHistory(_))
+        ) {
             return Ok(button);
         }
         self.finish_text(true)?;
@@ -786,6 +915,115 @@ fn with_editor(check: impl FnOnce(&mut Editor) -> Result<()>) -> Result<()> {
 }
 
 #[test]
+fn history_restores_editable_work_and_keeps_two_previous_captures() -> Result<()> {
+    with_editor(|e| {
+        let capture = |shade| Bitmap {
+            width: 160,
+            height: 96,
+            pixels: [shade, shade, shade, 255].repeat(160 * 96),
+        };
+        e.load(capture(255));
+        e.render()?;
+        assert!(e.history_preview(0).pixels == e.base.pixels);
+        assert_eq!(e.width, 3);
+        let l = e.layout();
+        e.down(l.screen(Point { x: 15., y: 20. }), false)?;
+        e.up(l.screen(Point { x: 130., y: 75. }));
+        assert_eq!(e.doc.marks[0].width, 3.);
+        let original = e.base.pixels.as_ptr();
+        e.load(capture(100));
+        let edited = e.history_preview(1).pixels.clone();
+        assert!(edited != e.history[0].base.pixels);
+        e.load(capture(50));
+        e.act(Action::RestoreHistory(2))?;
+        assert_eq!(e.base.pixels.as_ptr(), original);
+        assert_eq!(e.history[0].base.pixels[0], 50);
+        assert_eq!(e.history[1].base.pixels[0], 100);
+        assert!(e.doc.modified());
+        e.render()?;
+        assert!(e.image().pixels == edited);
+        e.act(Action::Undo)?;
+        assert!(e.doc.marks.is_empty());
+        e.render()?;
+        assert!(e.history_preview(2).pixels == e.base.pixels);
+        e.act(Action::Redo)?;
+        assert_eq!(e.doc.marks.len(), 1);
+        e.load(capture(20));
+        assert_eq!(e.history.len(), 2);
+        assert_eq!(e.history_preview(1).pixels[0], 50);
+        assert!(e.history_preview(2).pixels == edited);
+        e.act(Action::RemoveHistory(2))?;
+        assert_eq!(e.base.pixels[0], 20);
+        assert_eq!(e.history.len(), 1);
+        assert_eq!(e.history[0].base.pixels[0], 50);
+        Ok(())
+    })
+}
+
+#[test]
+fn clicking_history_keeps_the_latest_capture_in_place_and_restores_its_view() -> Result<()> {
+    with_editor(|e| {
+        for shade in [30, 60, 90] {
+            e.load(Bitmap {
+                width: 160,
+                height: 96,
+                pixels: [shade, shade, shade, 255].repeat(160 * 96),
+            });
+        }
+        e.act(Action::Tool(Tool::Rect))?;
+        e.act(Action::ZoomIn)?;
+        let l = e.layout();
+        let mut p = l.center();
+        e.begin_pan(p, true);
+        p.x += 25;
+        e.end_pan(p, true);
+        let view = e.layout().image;
+        let latest = e.base.pixels.as_ptr();
+        for slot in [2, 1, 0] {
+            let button = (0..l.client.bottom)
+                .map(|y| POINT { x: l.px(32), y })
+                .find(|&p| l.action(p, false) == Some(Action::RestoreHistory(slot)))
+                .unwrap();
+            let action = e.down(button, false)?.unwrap();
+            e.act(action)?;
+            e.render()?;
+            assert_eq!(e.active, slot);
+            assert_eq!(e.base.pixels[0], [90, 60, 30][slot]);
+            assert_eq!(
+                [0, 1, 2].map(|i| e.history_preview(i).pixels[0]),
+                [90, 60, 30]
+            );
+            assert!(e.down(button, false)?.is_none());
+        }
+        assert_eq!(e.base.pixels.as_ptr(), latest);
+        assert_eq!(e.layout().image, view);
+        assert!(e.tool == Tool::Rect);
+        e.act(Action::RestoreHistory(2))?;
+        e.act(Action::RemoveHistory(0))?;
+        assert_eq!(e.active, 1);
+        assert_eq!(e.history_preview(0).pixels[0], 60);
+        assert_eq!(e.history_preview(1).pixels[0], 30);
+        Ok(())
+    })
+}
+
+#[test]
+fn tool_icons_blend_their_edges_at_each_display_scale() -> Result<()> {
+    with_editor(|e| {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for tool in [Tool::Arrow, Tool::Line, Tool::Select, Tool::Oval] {
+                let icon = e.tool_icon(tool, scale, 0, 0xffffff)?;
+                assert_eq!(icon.width, 2 * (13.0 * scale).round() as u32);
+                let (pixels, _) = icon.pixels.as_chunks::<4>();
+                assert!(pixels.contains(&[0, 0, 0, 255]));
+                assert!(pixels.iter().filter(|p| p[0] > 0 && p[0] < 255).count() >= 16);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn tools_and_help_use_shortcuts_only_outside_text_entry() -> Result<()> {
     with_editor(|e| {
         let tools = [
@@ -842,7 +1080,7 @@ fn space_pans_large_and_zoomed_images_and_shift_constrains_drawing() -> Result<(
             e.load(Bitmap {
                 width,
                 height,
-                ..Default::default()
+                pixels: vec![255; (width * height * 4) as usize],
             });
             if width == 240 {
                 e.act(Action::ZoomIn)?;

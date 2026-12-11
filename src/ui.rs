@@ -1,5 +1,6 @@
 use crate::{
     Bitmap, Capture,
+    capture::Mode,
     editor::{Action, Editor, TOOLS, Tool},
     model::{Kind, Point},
     settings::Language,
@@ -8,7 +9,10 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
+            WindowsAndMessaging::*,
+        },
     },
     core::{Owned, PCWSTR, Result, w},
 };
@@ -21,6 +25,7 @@ const WHITE: u32 = 0xffffff;
 const ACCENT: u32 = 0xe34239;
 const TINT: u32 = 0xffedea;
 pub const COLORS: [u32; 6] = [0xf43e42, 0xff9c16, 0x0ba875, 0x2276ee, 0x9350e8, 0x202631];
+pub const WIDTHS: [u8; 3] = [3, 6, 10];
 
 pub trait RectExt {
     fn width(&self) -> i32;
@@ -62,9 +67,18 @@ pub struct Layout {
     pub image: RECT,
     pub scale: f32,
     dpi: f32,
+    history_len: usize,
+    active: usize,
 }
 impl Layout {
-    pub fn new(hwnd: HWND, b: &Bitmap, zoom: u16, focus: Point) -> Self {
+    pub fn new(
+        hwnd: HWND,
+        b: &Bitmap,
+        zoom: u16,
+        focus: Point,
+        history_len: usize,
+        active: usize,
+    ) -> Self {
         let mut client = RECT::default();
         let dpi = unsafe {
             let _ = GetClientRect(hwnd, &mut client);
@@ -76,6 +90,8 @@ impl Layout {
             image: RECT::default(),
             scale: zoom as f32 / 100.,
             dpi,
+            history_len,
+            active,
         };
         if b.width > 0 {
             let left = l.px(76) + 1;
@@ -158,6 +174,16 @@ impl Layout {
         )
     }
 
+    fn tool_step(&self) -> i32 {
+        // Reserve space for all three captures, even in a short window.
+        let available = self.client.height() - self.px(72 + 140);
+        (available / TOOLS.len() as i32).clamp(self.px(48), self.px(59))
+    }
+
+    fn history_divider(&self) -> i32 {
+        self.px(72 + 4) + self.tool_step() * TOOLS.len() as i32
+    }
+
     fn buttons(&self, editing: bool, mut button: impl FnMut(Action, RECT)) {
         let s = |n| self.px(n);
         let (w, h) = (self.client.width(), self.client.height());
@@ -180,11 +206,24 @@ impl Layout {
         ] {
             button(action, rect(w - s(x), s(12), s(width), s(38)));
         }
+        let step = self.tool_step();
         for (i, (tool, ..)) in TOOLS.iter().enumerate() {
             button(
                 Action::Tool(*tool),
-                rect(s(9), s(72 + i as i32 * 59), s(58), s(54)),
+                rect(s(9), s(72) + i as i32 * step, s(58), s(54).min(step)),
             );
+        }
+        let top = self.history_divider() + s(14);
+        let height = ((h - top - s(28)) / 3).clamp(s(24), s(44));
+        for i in 0..self.history_len {
+            let y = top + i as i32 * (height + s(10));
+            button(Action::RestoreHistory(i), rect(s(10), y, s(56), height));
+            if i != self.active {
+                button(
+                    Action::RemoveHistory(i),
+                    rect(s(52), y - s(6), s(20), s(20)),
+                );
+            }
         }
         if editing {
             button(
@@ -211,7 +250,7 @@ impl Layout {
                 rect(start + s(i as i32 * 34), h - s(46), s(32), s(36)),
             );
         }
-        for (i, width) in [3, 6, 10].into_iter().enumerate() {
+        for (i, width) in WIDTHS.into_iter().enumerate() {
             button(
                 Action::Width(width),
                 rect(start + s(228 + i as i32 * 43), h - s(45), s(40), s(34)),
@@ -242,35 +281,29 @@ pub fn cursor(name: PCWSTR) {
     }
 }
 
-pub fn app_icon(instance: HINSTANCE) -> Result<HICON> {
-    let mut pixels = [0u32; 32 * 32];
-    let mut mask = [0xffu8; 128];
-    for y in 0..32i32 {
-        for x in 0..32i32 {
-            let dx = x.min(31 - x);
-            let dy = y.min(31 - y);
-            if (7 - dx).max(0).pow(2) + (7 - dy).max(0).pow(2) > 49 {
-                continue;
-            }
-            let i = ((31 - y) * 32 + x) as usize;
-            mask[i / 8] &= !(128 >> (i % 8));
-            let white = ((6..=8).contains(&dx) && (6..=12).contains(&dy))
-                || ((6..=8).contains(&dy) && (6..=12).contains(&dx))
-                || (2 * x - 31).pow(2) + (2 * y - 31).pow(2) <= 55;
-            pixels[i] = 0xff000000 | if white { WHITE } else { ACCENT };
-        }
-    }
+pub fn app_icon(instance: HINSTANCE, size: i32) -> Result<Owned<HICON>> {
     unsafe {
-        CreateIcon(
+        let icon = LoadImageW(
             Some(instance),
-            32,
-            32,
-            1,
-            32,
-            mask.as_ptr(),
-            pixels.as_ptr().cast(),
-        )
+            PCWSTR(101 as _),
+            IMAGE_ICON,
+            size,
+            size,
+            IMAGE_FLAGS::default(),
+        )?;
+        Ok(Owned::new(HICON(icon.0)))
     }
+}
+
+#[test]
+fn windows_loads_the_embedded_app_icon() -> Result<()> {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
+    for size in [16, 20, 24, 32, 40, 48, 64, 96, 128, 256] {
+        let icon = app_icon(instance, size)?;
+        assert!(!icon.is_invalid());
+    }
+    Ok(())
 }
 
 pub fn paint(hwnd: HWND, draw: impl FnOnce(HDC, RECT)) {
@@ -433,6 +466,36 @@ fn image(dc: HDC, r: RECT, b: &Bitmap, clip: RECT) {
 }
 
 #[test]
+fn three_history_items_and_two_close_buttons_fit_short_windows() {
+    for dpi in [1.0, 1.25, 1.5, 2.0] {
+        let l = Layout {
+            client: rect(0, 0, (700. * dpi) as i32, (495. * dpi) as i32),
+            image: rect(0, 0, 100, 100),
+            canvas: RECT::default(),
+            scale: 1.,
+            dpi,
+            history_len: 3,
+            active: 1,
+        };
+        let mut hits = 0;
+        l.buttons(false, |a, r| {
+            if matches!(a, Action::RestoreHistory(_) | Action::RemoveHistory(_)) {
+                assert!(a != Action::RemoveHistory(l.active));
+                assert!(r.top > l.history_divider() && r.bottom <= l.client.bottom);
+                let center = POINT {
+                    x: (r.left + r.right) / 2,
+                    y: (r.top + r.bottom) / 2,
+                };
+                assert!(l.action(center, false) == Some(a));
+                assert!(l.action(center, true) == Some(a));
+                hits += 1;
+            }
+        });
+        assert_eq!(hits, 5);
+    }
+}
+
+#[test]
 fn large_zoom_draws_the_visible_source_rows_and_columns() {
     let mut bitmap = Bitmap {
         width: 5120,
@@ -455,12 +518,237 @@ fn large_zoom_draws_the_visible_source_rows_and_columns() {
     }
 }
 
-pub fn overlay(dc: HDC, c: &Capture, hwnd: HWND, lang: Language) {
+#[derive(Clone, Copy)]
+pub struct CaptureGuide {
+    desktop_origin: POINT,
+    bounds: RECT,
+    dpi: u32,
+}
+
+impl CaptureGuide {
+    pub fn new(pointer: POINT, x: i32, y: i32, screen: &Bitmap) -> Self {
+        let desktop_origin = POINT { x, y };
+        let desktop = rect(0, 0, screen.width as i32, screen.height as i32);
+        Self::at(pointer, desktop_origin, desktop).unwrap_or(Self {
+            desktop_origin,
+            bounds: desktop,
+            dpi: USER_DEFAULT_SCREEN_DPI,
+        })
+    }
+
+    fn at(pointer: POINT, desktop_origin: POINT, desktop: RECT) -> Option<Self> {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let (mut dpi, mut dpi_y) = (0, 0);
+        unsafe {
+            let monitor = MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST);
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return None;
+            }
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_err()
+                || dpi == 0
+            {
+                dpi = USER_DEFAULT_SCREEN_DPI;
+            }
+        }
+        Self::from_monitor(info.rcMonitor, desktop_origin, desktop, dpi)
+    }
+
+    pub(crate) fn from_monitor(
+        monitor: RECT,
+        desktop_origin: POINT,
+        desktop: RECT,
+        dpi: u32,
+    ) -> Option<Self> {
+        let bounds = RECT {
+            left: (monitor.left - desktop_origin.x).max(desktop.left),
+            top: (monitor.top - desktop_origin.y).max(desktop.top),
+            right: (monitor.right - desktop_origin.x).min(desktop.right),
+            bottom: (monitor.bottom - desktop_origin.y).min(desktop.bottom),
+        };
+        (bounds.width() > 0 && bounds.height() > 0).then_some(Self {
+            desktop_origin,
+            bounds,
+            dpi,
+        })
+    }
+
+    fn px(&self, v: i32) -> i32 {
+        v * self.dpi as i32 / USER_DEFAULT_SCREEN_DPI as i32
+    }
+
+    pub fn toolbar(&self) -> RECT {
+        let b = self.bounds;
+        let width = self.px(392).min(b.width());
+        let height = self.px(76).min(b.height());
+        rect(
+            b.left + (b.width() - width) / 2,
+            b.top + self.px(32).min(b.height() - height),
+            width,
+            height,
+        )
+    }
+
+    fn buttons(&self) -> [(Mode, RECT); 3] {
+        let r = self.toolbar();
+        let left = r.left + self.px(6);
+        let width = r.width() - self.px(12);
+        let btn = |a, b| {
+            rect(
+                left + width * a / 100,
+                r.top + self.px(6),
+                width * b / 100 - width * a / 100,
+                self.px(38),
+            )
+        };
+        [
+            (Mode::Area, btn(0, 29)),
+            (Mode::Window, btn(29, 62)),
+            (Mode::Screen, btn(62, 100)),
+        ]
+    }
+
+    pub fn button(&self, p: POINT) -> Option<Mode> {
+        self.buttons()
+            .into_iter()
+            .find(|(_, r)| r.contains(p))
+            .map(|(mode, _)| mode)
+    }
+
+    pub fn monitor(&self, p: POINT, desktop: RECT) -> RECT {
+        self.at_point(p, desktop).bounds
+    }
+
+    fn at_point(self, p: POINT, desktop: RECT) -> Self {
+        if self.bounds.contains(p) {
+            return self;
+        }
+        let point = POINT {
+            x: p.x + self.desktop_origin.x,
+            y: p.y + self.desktop_origin.y,
+        };
+        Self::at(point, self.desktop_origin, desktop).unwrap_or(self)
+    }
+
+    fn badge(&self, r: RECT) -> RECT {
+        let b = self.bounds;
+        let width = self.px(132).min(b.width());
+        let height = self.px(29).min(b.height());
+        rect(
+            r.left.clamp(b.left, b.right - width),
+            (r.top - self.px(37)).clamp(b.top, b.bottom - height),
+            width,
+            height,
+        )
+    }
+}
+
+#[test]
+fn capture_hint_centers_on_each_monitor_at_its_own_scale() {
+    let origin = POINT { x: -1920, y: -1440 };
+    let desktop = rect(0, 0, 4480, 2520);
+    for (monitor, dpi, hint) in [
+        (rect(-1920, -240, 1920, 1080), 96, rect(764, 1232, 392, 76)),
+        (rect(640, -1440, 1920, 1440), 144, rect(3226, 48, 588, 114)),
+        (rect(0, 0, 2560, 1080), 120, rect(2955, 1480, 490, 95)),
+    ] {
+        let guide = CaptureGuide::from_monitor(monitor, origin, desktop, dpi).unwrap();
+        assert_eq!(guide.toolbar(), hint);
+        for (mode, r) in guide.buttons() {
+            let p = POINT {
+                x: (r.left + r.right) / 2,
+                y: (r.top + r.bottom) / 2,
+            };
+            assert_eq!(guide.button(p), Some(mode));
+            assert_eq!(guide.monitor(p, desktop), guide.bounds);
+        }
+    }
+}
+
+#[test]
+fn capture_size_badge_stays_on_the_monitor_near_the_selection_edge() {
+    let origin = POINT { x: -1920, y: -1440 };
+    let desktop = rect(0, 0, 4480, 2520);
+    let monitor = rect(640, -1440, 1920, 1440);
+    let guide = CaptureGuide::from_monitor(monitor, origin, desktop, 144).unwrap();
+    let selection = rect(4450, 14, 30, 1600);
+    assert_eq!(guide.badge(selection), rect(4282, 0, 198, 43));
+}
+
+fn capture_toolbar(dc: HDC, c: &Capture, lang: Language) {
+    let guide = c.guide;
+    let s = |n| guide.px(n);
+    let bar = guide.toolbar();
+    rounded(dc, bar, s(12), INK);
+    for (mode, r) in guide.buttons() {
+        let (key, name) = match mode {
+            Mode::Area => ("1", lang.t("Area", "영역")),
+            Mode::Window => ("2", lang.t("Window", "창")),
+            Mode::Screen => ("3", lang.t("Full screen", "전체 화면")),
+        };
+        let active = c.mode == mode;
+        if active || c.hover == Some(mode) {
+            rounded(
+                dc,
+                r.inset(s(1)),
+                s(7),
+                if active { ACCENT } else { 0x314157 },
+            );
+        }
+        let keycap = rect(
+            r.left + s(11),
+            r.top + (r.height() - s(20)) / 2,
+            s(20),
+            s(20),
+        );
+        rounded(dc, keycap, s(4), if active { WHITE } else { 0x435067 });
+        label(
+            dc,
+            keycap,
+            key,
+            s(13),
+            if active { ACCENT } else { WHITE },
+            true,
+        );
+        let text = rect(
+            keycap.right,
+            r.top,
+            r.right - keycap.right - s(5),
+            r.height(),
+        );
+        label(dc, text, name, s(14), WHITE, true);
+    }
+    let hint = match c.mode {
+        Mode::Area => lang.t(
+            "Drag to select an area    ·    Esc to cancel",
+            "드래그로 영역 선택    ·    Esc 취소",
+        ),
+        Mode::Window => lang.t(
+            "Click a window   ·   Shift to include frame   ·   Esc to cancel",
+            "클릭으로 창 내부 선택   ·   Shift로 테두리 포함   ·   Esc 취소",
+        ),
+        Mode::Screen => lang.t(
+            "Click a display   ·   Shift+Enter for all   ·   Esc to cancel",
+            "모니터 클릭   ·   Shift+Enter 전체 모니터   ·   Esc 취소",
+        ),
+    };
+    label(
+        dc,
+        rect(bar.left + s(4), bar.top + s(44), bar.width() - s(8), s(29)),
+        hint,
+        s(13),
+        0xdce4f0,
+        false,
+    );
+}
+
+pub fn overlay(dc: HDC, c: &Capture, lang: Language) {
     let (w, h) = (c.screen.width as i32, c.screen.height as i32);
-    let s = |v: i32| v * unsafe { GetDpiForWindow(hwnd) } as i32 / 96;
     let screen = rect(0, 0, w, h);
     image(dc, screen, &c.screen, screen);
-    let region = c.region();
+    let region = c.region;
     let r = region.unwrap_or_default();
     unsafe {
         let shade = CreateCompatibleDC(Some(dc));
@@ -497,86 +785,29 @@ pub fn overlay(dc: HDC, c: &Capture, hwnd: HWND, lang: Language) {
         let _ = DeleteDC(shade);
     }
     if region.is_some() {
-        frame(dc, r.inset(-1), WHITE);
-        frame(dc, r.inset(-2), ACCENT);
-        let size = format!("{} × {}", r.width(), r.height());
-        let badge = rect(
-            r.left.min((w - s(132)).max(0)),
-            (r.top - s(37)).max(0),
-            s(132),
-            s(29),
+        let guide = c.guide.at_point(
+            POINT {
+                x: r.left,
+                y: r.top,
+            },
+            screen,
         );
-        rounded(dc, badge, s(6), INK);
-        label(dc, badge, &size, s(13), WHITE, true);
-    } else {
-        let hint = rect((w - s(356)) / 2, s(32), s(356), s(42));
-        rounded(dc, hint, s(10), INK);
-        label(
-            dc,
-            hint,
-            lang.t(
-                "Drag to select an area     ·     Esc to cancel",
-                "드래그로 영역 선택     ·     Esc로 취소",
-            ),
-            s(15),
-            WHITE,
-            true,
-        );
-    }
-}
-
-fn tool_icon(dc: HDC, l: &Layout, r: RECT, tool: Tool, color: u32) {
-    let s = |v| l.px(v);
-    let center = (r.left + r.right) / 2;
-    let y = r.top + s(17);
-    let p = |x, v| POINT {
-        x: center + s(x),
-        y: y + s(v),
-    };
-    let pen = s(2).max(1);
-    match tool {
-        Tool::Arrow | Tool::Line => {
-            line(dc, &[p(-9, 8), p(8, -8)], color, pen);
-            if tool == Tool::Arrow {
-                line(dc, &[p(-2, -8), p(8, -8), p(8, 2)], color, pen);
+        if c.mode == Mode::Area {
+            frame(dc, r.inset(-1), WHITE);
+            frame(dc, r.inset(-2), ACCENT);
+        } else {
+            // A display or maximized window can touch every outer edge.
+            for n in 0..guide.px(3) {
+                frame(dc, r.inset(n), ACCENT);
             }
         }
-        Tool::Select => line(
-            dc,
-            &[
-                p(-6, -10),
-                p(-5, 8),
-                p(-1, 3),
-                p(4, 10),
-                p(7, 8),
-                p(2, 1),
-                p(9, 0),
-                p(-6, -10),
-            ],
-            color,
-            pen,
-        ),
-        Tool::Rect | Tool::Oval => unsafe {
-            let brush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
-            let stroke = CreatePen(PS_SOLID, pen, rgb(color));
-            let old = SelectObject(dc, stroke.into());
-            if tool == Tool::Rect {
-                let _ = Rectangle(dc, center - s(10), y - s(7), center + s(10), y + s(7));
-            } else {
-                let _ = Ellipse(dc, center - s(10), y - s(8), center + s(10), y + s(8));
-            }
-            SelectObject(dc, old);
-            SelectObject(dc, brush);
-            let _ = DeleteObject(stroke.into());
-        },
-        Tool::Text => label(
-            dc,
-            rect(r.left, y - s(16), r.width(), s(30)),
-            "T",
-            s(23),
-            color,
-            true,
-        ),
+        let size = format!("{} × {}", r.width(), r.height());
+        let badge = guide.badge(r);
+        rounded(dc, badge, guide.px(6), INK);
+        label(dc, badge, &size, guide.px(13), WHITE, true);
+    }
+    if c.origin.is_none() {
+        capture_toolbar(dc, c, lang);
     }
 }
 
@@ -654,7 +885,7 @@ fn welcome(dc: HDC, l: &Layout, hotkey: Option<&str>, tray: bool, lang: Language
     }
 }
 
-pub fn editor(dc: HDC, l: &Layout, e: &Editor, icon: HICON, hotkey: Option<&str>, tray: bool) {
+pub fn editor(dc: HDC, l: &Layout, e: &mut Editor, icon: HICON, hotkey: Option<&str>, tray: bool) {
     let s = |v| l.px(v);
     let (w, h) = (l.client.width(), l.client.height());
     let ready = e.base.width != 0;
@@ -663,7 +894,7 @@ pub fn editor(dc: HDC, l: &Layout, e: &Editor, icon: HICON, hotkey: Option<&str>
     fill(dc, rect(0, 0, w, s(62)), WHITE);
     fill(dc, rect(0, s(62), w, 1), BORDER);
     unsafe {
-        let _ = DrawIconEx(dc, s(21), s(16), icon, s(30), s(30), 0, None, DI_NORMAL);
+        let _ = DrawIconEx(dc, s(20), s(15), icon, s(32), s(32), 0, None, DI_NORMAL);
     }
     label(
         dc,
@@ -678,6 +909,7 @@ pub fn editor(dc: HDC, l: &Layout, e: &Editor, icon: HICON, hotkey: Option<&str>
         fill(dc, rect(s(76), s(63), 1, h), BORDER);
         fill(dc, rect(s(76), h - s(56), w, s(56)), WHITE);
         fill(dc, rect(s(76), h - s(56), w, 1), BORDER);
+        fill(dc, rect(s(12), l.history_divider(), s(52), 1), BORDER);
         let saved = unsafe {
             let c = l.canvas;
             let saved = SaveDC(dc);
@@ -753,6 +985,11 @@ pub fn editor(dc: HDC, l: &Layout, e: &Editor, icon: HICON, hotkey: Option<&str>
                     Action::ZoomOut => lang.t("Zoom out   −", "축소   −"),
                     Action::ZoomIn => lang.t("Zoom in   +", "확대   +"),
                     Action::ActualSize => lang.t("Actual size   1", "원본 크기   1"),
+                    Action::RestoreHistory(i) if i == l.active => {
+                        lang.t("Current capture", "현재 작업")
+                    }
+                    Action::RestoreHistory(_) => lang.t("Open capture", "캡처 열기"),
+                    Action::RemoveHistory(_) => lang.t("Remove from history", "히스토리에서 제거"),
                     Action::Tool(tool) => {
                         let &(_, key, en, ko) = TOOLS.iter().find(|(t, ..)| *t == tool).unwrap();
                         tool_hint = format!("{}   {}", lang.t(en, ko), char::from(key));
@@ -829,14 +1066,76 @@ pub fn editor(dc: HDC, l: &Layout, e: &Editor, icon: HICON, hotkey: Option<&str>
         let x = (r.left + r.right) / 2;
         let y = (r.top + r.bottom) / 2;
         match a {
+            Action::RestoreHistory(i) => {
+                let preview = e.history_preview(i);
+                let active = i == l.active;
+                let outline = if active {
+                    ACCENT
+                } else if hovered {
+                    MUTED
+                } else {
+                    BORDER
+                };
+                rounded(dc, r, s(6), outline);
+                rounded(
+                    dc,
+                    r.inset(if active { s(2) } else { 1 }),
+                    s(5),
+                    if active { TINT } else { LIGHT },
+                );
+                if active {
+                    rounded(dc, rect(s(2), y - s(8), s(4), s(16)), s(2), ACCENT);
+                }
+                let area = r.inset(s(3));
+                let scale = (area.width() as f32 / preview.width as f32)
+                    .min(area.height() as f32 / preview.height as f32);
+                let width = (preview.width as f32 * scale).round().max(1.) as i32;
+                let height = (preview.height as f32 * scale).round().max(1.) as i32;
+                let bounds = rect(x - width / 2, y - height / 2, width, height);
+                image(dc, bounds, preview, bounds);
+            }
+            Action::RemoveHistory(_) => {
+                rounded(dc, r, s(10), WHITE);
+                rounded(
+                    dc,
+                    r.inset(s(2)),
+                    s(8),
+                    if hovered { ACCENT } else { MUTED },
+                );
+                let glyph = rect(r.left, r.top - s(1), r.width(), r.height());
+                label(dc, glyph, "×", s(15), WHITE, true);
+            }
             Action::Tool(tool) => {
                 let active = tool == e.tool;
                 let color = if active { ACCENT } else { INK };
+                let bg = if active {
+                    TINT
+                } else if hovered {
+                    LIGHT
+                } else {
+                    WHITE
+                };
                 if active || hovered {
-                    rounded(dc, r, s(8), if active { TINT } else { LIGHT });
+                    rounded(dc, r, s(8), bg);
                 }
-                tool_icon(dc, l, r, tool, color);
-                if let Some(&(_, _, en, ko)) = TOOLS.iter().find(|(t, ..)| *t == tool) {
+                let y = r.top + s(17);
+                if let Some(&(_, key, en, ko)) = TOOLS.iter().find(|(t, ..)| *t == tool) {
+                    if tool != Tool::Text
+                        && let Ok(icon) = e.tool_icon(tool, l.dpi, color, bg)
+                    {
+                        let half = icon.width as i32 / 2;
+                        let bounds = rect(x - half, y - half, 2 * half, 2 * half);
+                        image(dc, bounds, icon, bounds);
+                    } else {
+                        label(
+                            dc,
+                            rect(r.left, y - s(16), r.width(), s(30)),
+                            char::from(key).encode_utf8(&mut [0; 4]),
+                            s(23),
+                            color,
+                            true,
+                        );
+                    }
                     label(
                         dc,
                         rect(r.left, r.top + s(30), r.width(), s(20)),
