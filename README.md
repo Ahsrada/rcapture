@@ -95,7 +95,7 @@ Every capture goes to the clipboard. In **Settings → After capture**, choose w
 | Option | Behavior |
 | --- | --- |
 | **Open editor** | Open the capture in the editor without a preview. |
-| **Show preview** (default) | Show a clickable thumbnail on the monitor under the pointer. Starting a new capture clears the previous preview. |
+| **Show preview** (default) | Show a clickable thumbnail on the monitor under the pointer. The preview closes when you start editing that capture, copy an image in the editor, or start a new capture. |
 | **Copy to clipboard only** | Copy silently, without a preview or a change of focus. |
 
 With **Show preview** selected, enter a positive whole number in **Preview duration (ms)**. The default is `4000` (four seconds). For a shorter preview, try `1500` (1.5 seconds). The brief fade fits within that time and respects the Windows animation setting.

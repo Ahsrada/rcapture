@@ -1,7 +1,7 @@
 use crate::{
     Bitmap, Capture,
     capture::{Button, Mode},
-    editor::{Action, Editor, TOOLS, Tool},
+    editor::{Action, Editor, Notice, TOOLS, Tool},
     model::{Kind, Point},
     settings::Language,
 };
@@ -312,12 +312,23 @@ fn windows_loads_the_embedded_app_icon() -> Result<()> {
     Ok(())
 }
 
-pub fn paint(hwnd: HWND, draw: impl FnOnce(HDC, RECT)) {
+pub fn paint(hwnd: HWND, draw: impl FnMut(HDC, RECT)) {
+    paint_regions(hwnd, &[], draw);
+}
+
+fn paint_regions(hwnd: HWND, regions: &[RECT], mut draw: impl FnMut(HDC, RECT)) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut ps);
-        let r = ps.rcPaint;
-        if r.width() > 0 && r.height() > 0 {
+        let regions = if regions.is_empty() {
+            std::slice::from_ref(&ps.rcPaint)
+        } else {
+            regions
+        };
+        for &r in regions {
+            if r.width() <= 0 || r.height() <= 0 {
+                continue;
+            }
             let mem = CreateCompatibleDC(Some(dc));
             let buffer = CreateCompatibleBitmap(dc, r.width(), r.height());
             if mem.is_invalid() || buffer.is_invalid() {
@@ -841,32 +852,129 @@ fn capture_toolbar(dc: HDC, c: &Capture, lang: Language, palette: Palette) {
     );
 }
 
-pub fn overlay_damage(c: &Capture, previous: Option<RECT>, toolbar_changed: bool) -> Option<RECT> {
-    let mut area = toolbar_changed.then(|| c.guide.toolbar().inset(-1));
+fn selection_badge(c: &Capture, r: RECT) -> RECT {
+    c.guide
+        .at_point(
+            POINT {
+                x: r.left,
+                y: r.top,
+            },
+            c.bounds(),
+        )
+        .badge(r)
+        .inset(-1)
+}
+
+// On small selections another paint buffer costs more than redrawing the center.
+fn large_selection(r: RECT) -> bool {
+    i64::from(r.width()) * i64::from(r.height()) >= 512 * 512
+}
+
+pub fn overlay_damage(
+    c: &Capture,
+    previous: Option<RECT>,
+    toolbar_changed: bool,
+    mut invalidate: impl FnMut(RECT),
+) {
+    if previous != c.region
+        && c.mode == Mode::Area
+        && !toolbar_changed
+        && let (Some(old), Some(new)) = (previous, c.region)
+    {
+        let mut common = RECT::default();
+        unsafe {
+            let _ = IntersectRect(&mut common, &old, &new);
+        }
+        if large_selection(common) {
+            let mut bounds = RECT::default();
+            unsafe {
+                let _ = UnionRect(&mut bounds, &old, &new);
+            }
+            // In area mode one corner is fixed. Include both two-pixel borders.
+            let outer = bounds.inset(-2);
+            if bounds.left != common.left {
+                invalidate(RECT {
+                    right: common.left + 2,
+                    ..outer
+                });
+            } else if bounds.right != common.right {
+                invalidate(RECT {
+                    left: common.right - 2,
+                    ..outer
+                });
+            }
+            if bounds.top != common.top {
+                invalidate(RECT {
+                    bottom: common.top + 2,
+                    ..outer
+                });
+            } else if bounds.bottom != common.bottom {
+                invalidate(RECT {
+                    top: common.bottom - 2,
+                    ..outer
+                });
+            }
+            let (before, after) = (selection_badge(c, old), selection_badge(c, new));
+            if before != after {
+                invalidate(before);
+            }
+            invalidate(after);
+            return;
+        }
+    }
+    let mut area = if toolbar_changed {
+        c.guide.toolbar().inset(-1)
+    } else {
+        RECT::default()
+    };
     if previous != c.region {
         for r in [previous, c.region].into_iter().flatten() {
-            let guide = c.guide.at_point(
-                POINT {
-                    x: r.left,
-                    y: r.top,
-                },
-                c.bounds(),
-            );
-            // The size badge can extend past either edge of a narrow selection.
-            for part in [r.inset(-2), guide.badge(r).inset(-1)] {
-                area = Some(match area {
-                    None => part,
-                    Some(old) => RECT {
-                        left: old.left.min(part.left),
-                        top: old.top.min(part.top),
-                        right: old.right.max(part.right),
-                        bottom: old.bottom.max(part.bottom),
-                    },
-                });
+            for part in [r.inset(-2), selection_badge(c, r)] {
+                let old = area;
+                unsafe {
+                    let _ = UnionRect(&mut area, &old, &part);
+                }
             }
         }
     }
-    area
+    if area.width() > 0 {
+        invalidate(area);
+    }
+}
+
+pub fn paint_overlay(hwnd: HWND, c: &Capture, lang: Language, palette: Palette) {
+    // BeginPaint reports just the bounding box. Keep separate strips so we
+    // don't allocate and copy the middle of a large selection on every move.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Damage {
+        header: RGNDATAHEADER,
+        rects: [RECT; 16],
+    }
+    let mut damage = Damage::default();
+    let mut regions: &[RECT] = &[];
+    if c.mode == Mode::Area && c.region.is_some_and(large_selection) {
+        unsafe {
+            let region = Owned::new(CreateRectRgn(0, 0, 0, 0));
+            if !region.is_invalid()
+                && GetUpdateRgn(hwnd, *region, false) == COMPLEXREGION
+                && GetRegionData(
+                    *region,
+                    size_of::<Damage>() as u32,
+                    Some((&raw mut damage).cast()),
+                ) != 0
+            {
+                // Fall back to rcPaint if many mouse moves accumulated.
+                regions = damage
+                    .rects
+                    .get(..damage.header.nCount as usize)
+                    .unwrap_or_default();
+            }
+        }
+    }
+    paint_regions(hwnd, regions, |dc, clip| {
+        overlay(dc, c, lang, palette, clip)
+    });
 }
 
 pub fn overlay(dc: HDC, c: &Capture, lang: Language, palette: Palette, clip: RECT) {
@@ -1196,8 +1304,18 @@ pub fn editor(
                 );
             }
         }
-        if !e.notice.is_empty() {
-            let text_width = s(e.notice.chars().count() as i32 * 16);
+        if let Some(notice) = e.notice {
+            let message = match notice {
+                Notice::Copied => lang.t("Copied", "복사됨"),
+                Notice::Saved => lang.t("Saved as PNG", "PNG로 저장했습니다"),
+                Notice::CopyFailed => lang.t(
+                    "Copy failed. Press Ctrl+C to retry.",
+                    "복사 실패 · Ctrl+C로 다시 시도하세요",
+                ),
+            };
+            let mut measured = l.client;
+            draw_label(dc, &mut measured, message, s(15), WHITE, true, DT_CALCRECT);
+            let text_width = (measured.width() + s(8)).min(w - s(140)).max(s(54));
             let width = text_width + s(52);
             let toast = rect((w + s(76) - width) / 2, h - s(108), width, s(40));
             rounded(
@@ -1210,16 +1328,27 @@ pub fn editor(
                 x: toast.left + s(22 + x),
                 y: toast.top + s(20 + y),
             };
-            line(
-                dc,
-                &[check(-6, 0), check(-2, 4), check(6, -4)],
-                0x8ce8ba,
-                s(2),
-            );
+            if notice == Notice::CopyFailed {
+                label(
+                    dc,
+                    rect(toast.left + s(10), toast.top, s(24), toast.height()),
+                    "!",
+                    s(21),
+                    0xff938b,
+                    true,
+                );
+            } else {
+                line(
+                    dc,
+                    &[check(-6, 0), check(-2, 4), check(6, -4)],
+                    0x8ce8ba,
+                    s(2),
+                );
+            }
             label(
                 dc,
                 rect(toast.left + s(36), toast.top, text_width, toast.height()),
-                e.notice,
+                message,
                 s(15),
                 WHITE,
                 true,

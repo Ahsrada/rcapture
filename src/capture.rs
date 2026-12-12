@@ -311,15 +311,20 @@ mod tests {
 
     #[test]
     fn damage_clears_old_borders_and_badges_without_repainting_the_desktop() {
+        let damage = |c: &Capture, previous, toolbar| {
+            let mut area = None;
+            ui::overlay_damage(c, previous, toolbar, |r| assert!(area.replace(r).is_none()));
+            area
+        };
         let mut c = example();
         let toolbar = c.guide.toolbar();
-        assert_eq!(ui::overlay_damage(&c, None, false), None);
-        assert_eq!(ui::overlay_damage(&c, None, true), Some(toolbar.inset(-1)));
+        assert_eq!(damage(&c, None, false), None);
+        assert_eq!(damage(&c, None, true), Some(toolbar.inset(-1)));
         assert!(c.down(POINT { x: 780, y: 450 }, false));
         c.update(POINT { x: 790, y: 470 }, false);
         let previous = c.region;
         c.update(POINT { x: 725, y: 310 }, false);
-        let changed = ui::overlay_damage(&c, previous, false).unwrap();
+        let changed = damage(&c, previous, false).unwrap();
         // The old badge extends left of both selections, the new one above them.
         assert_eq!(
             changed,
@@ -330,15 +335,31 @@ mod tests {
                 bottom: 473
             }
         );
-        assert_eq!(ui::overlay_damage(&c, c.region, false), None);
+        assert_eq!(damage(&c, c.region, false), None);
         let previous = c.region;
         c.update(c.origin.unwrap(), false);
         assert!(c.region.is_none());
         assert!(
-            ui::overlay_damage(&c, previous, false)
+            damage(&c, previous, false)
                 .unwrap()
                 .contains(POINT { x: 668, y: 273 })
         );
+    }
+
+    #[test]
+    fn large_drag_repaints_both_edges_and_badge_but_skips_the_center() {
+        let mut c = example();
+        assert!(c.down(POINT { x: 20, y: 150 }, false));
+        c.update(POINT { x: 770, y: 560 }, false);
+        let old = c.region;
+        c.update(POINT { x: 788, y: 537 }, false);
+        let mut parts = Vec::new();
+        ui::overlay_damage(&c, old, false, |r| parts.push(r));
+        let painted = |x, y| parts.iter().any(|r| r.contains(POINT { x, y }));
+        assert!(painted(771, 154) && painted(790, 154));
+        assert!(painted(42, 540) && painted(42, 562));
+        assert!(painted(32, 120));
+        assert!(!painted(400, 350));
     }
 
     #[test]

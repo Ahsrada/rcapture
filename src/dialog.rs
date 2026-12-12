@@ -771,6 +771,20 @@ impl Dialog<'_> {
             ..current
         };
         self.app.borrow_mut().apply_settings(next)?;
+        if self.app.borrow().shortcut.is_none() {
+            let message = lang.t(
+                "Settings saved, but the capture shortcut is still unavailable. Choose another shortcut or use Ctrl+N in the editor.",
+                "설정은 저장했지만 캡처 단축키를 등록하지 못했습니다. 다른 단축키를 지정하거나 편집기에서 Ctrl+N을 누르세요.",
+            );
+            unsafe {
+                MessageBoxW(
+                    Some(hwnd),
+                    &HSTRING::from(message),
+                    w!("RCapture"),
+                    MB_ICONWARNING,
+                );
+            }
+        }
         unsafe { EndDialog(hwnd, IDOK.0 as isize) }
     }
 }

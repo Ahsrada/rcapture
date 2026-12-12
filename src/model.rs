@@ -220,33 +220,43 @@ impl Document {
         self.redo.clear();
     }
 
-    pub fn undo(&mut self) -> Option<Tool> {
-        let mut edit = self.undo.pop_back()?;
+    pub fn undo(&mut self, tool: &mut Tool) -> bool {
+        let Some(mut edit) = self.undo.pop_back() else {
+            return false;
+        };
         mem::swap(&mut self.marks, &mut edit.marks);
         self.selected = None;
-        let tool = edit.created_with;
+        if let Some(previous) = edit.created_with {
+            *tool = previous;
+        }
         self.redo.push(edit);
-        tool
+        true
     }
 
-    pub fn redo(&mut self) -> Option<Tool> {
-        let mut edit = self.redo.pop()?;
+    pub fn redo(&mut self, tool: &mut Tool) -> bool {
+        let Some(mut edit) = self.redo.pop() else {
+            return false;
+        };
         mem::swap(&mut self.marks, &mut edit.marks);
         self.selected = None;
-        let tool = edit.created_with.map(|_| Tool::Select);
+        if edit.created_with.is_some() {
+            *tool = Tool::Select;
+        }
         self.undo.push_back(edit);
-        tool
+        true
     }
 
-    pub fn delete(&mut self) {
-        if let Some(index) = self
+    pub fn delete(&mut self) -> bool {
+        let Some(index) = self
             .selected
             .take()
             .filter(|&index| index < self.marks.len())
-        {
-            self.record();
-            self.marks.remove(index);
-        }
+        else {
+            return false;
+        };
+        self.record();
+        self.marks.remove(index);
+        true
     }
 
     pub fn pick(&self, p: Point, tolerance: f32) -> Option<usize> {
@@ -345,11 +355,13 @@ mod tests {
         let edge = Point { x: 15.0, y: 0.0 };
         document.selected = document.pick(edge, 1.0);
         assert_eq!(document.selected, Some(1));
-        document.delete();
+        let mut tool = Tool::Line;
+        assert!(document.delete());
         assert!(document.modified());
-        document.undo();
+        assert!(document.undo(&mut tool));
         assert!(!document.modified());
-        document.redo();
+        assert!(document.redo(&mut tool));
+        assert_eq!(tool, Tool::Line);
         assert_eq!(document.pick(edge, 1.0), Some(0));
     }
 }

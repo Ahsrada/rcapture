@@ -11,7 +11,10 @@ mod shortcut;
 mod targets;
 mod ui;
 
-use std::cell::RefCell;
+use std::{
+    cell::{Cell, RefCell},
+    sync::LazyLock,
+};
 use windows::{
     Wdk::System::SystemServices::RtlGetVersion,
     Win32::{
@@ -36,7 +39,7 @@ use windows::{
 
 use bitmap::Bitmap;
 use capture::{Button, Capture, Mode};
-use editor::{Action, Editor};
+use editor::{Action, Editor, Notice};
 use settings::{AfterCapture, Language, Settings};
 use shortcut::Shortcut;
 use ui::RectExt;
@@ -45,6 +48,8 @@ const TRAY: u32 = WM_APP + 1;
 const SHOW_EDITOR: u32 = WM_APP + 2;
 const CLEAR_NOTICE: usize = 1;
 const EDITOR_CLASS: PCWSTR = w!("RCapture.Editor");
+static TASKBAR_CREATED: LazyLock<u32> =
+    LazyLock::new(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
 
 enum CaptureEnd {
     Cancel,
@@ -58,7 +63,6 @@ struct App {
     icon: HICON,
     tray: NOTIFYICONDATAW,
     tray_active: bool,
-    taskbar_created: u32,
     settings: Settings,
     shortcut: Option<Shortcut>,
     shortcut_label: Option<String>,
@@ -69,6 +73,8 @@ struct App {
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static THEME_CHANGED: Cell<bool> = const { Cell::new(false) };
+    static TRAY_LOST: Cell<bool> = const { Cell::new(false) };
 }
 
 fn refresh(hwnd: HWND) {
@@ -181,14 +187,12 @@ fn run() -> Result<()> {
         let tray_active = settings.show_tray && Shell_NotifyIconW(NIM_ADD, &tray).as_bool();
         let show_editor =
             !start_hidden || !tray_active && (settings.show_tray || shortcut.is_none());
-        let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         APP.set(Some(App {
             window,
             overlay,
             icon: *icon,
             tray,
             tray_active,
-            taskbar_created,
             settings,
             shortcut,
             shortcut_label,
@@ -316,20 +320,46 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
     }
     let handled = APP.with(|cell| {
-        // Win32 can dispatch nested messages during a dialog or a focus change.
+        // A native dialog runs its own message loop while App is borrowed.
+        // Coalesce system changes until the outer handler regains control.
         let Ok(mut state) = cell.try_borrow_mut() else {
+            if matches!(msg, WM_SETTINGCHANGE | WM_THEMECHANGED) {
+                THEME_CHANGED.set(true);
+            } else if msg != 0 && msg == *TASKBAR_CREATED {
+                TRAY_LOST.set(true);
+            }
             return false;
         };
         let Some(app) = state.as_mut() else {
             return false;
         };
-        match app.message(hwnd, msg, wp, lp) {
+        let handled = match app.message(hwnd, msg, wp, lp) {
             Ok(handled) => handled,
             Err(error) => {
                 error_box(Some(app.window), error);
                 true
             }
+        };
+        if app.preview.is_some() && app.editor.latest_capture_changed() {
+            // The popup shares its thumbnail with the latest history entry.
+            app.preview = None;
         }
+        if THEME_CHANGED.take() && app.settings.theme == settings::Theme::System {
+            app.editor.set_theme(app.settings.theme);
+            if let Some(preview) = &app.preview {
+                refresh(preview.hwnd);
+            }
+            if app.capture.is_some() {
+                refresh(app.overlay);
+            }
+        }
+        if TRAY_LOST.take() && app.settings.show_tray {
+            app.update_tray();
+            if !app.tray_active && app.capture.is_none() {
+                app.show();
+            }
+        }
+        handled
     });
     if handled {
         LRESULT(0)
@@ -376,11 +406,18 @@ impl App {
         }
         self.settings = next;
         self.editor.lang = next.lang;
-        self.editor.notice = "";
+        self.editor.notice = None;
         set_tip(&mut self.tray, next.lang, self.shortcut_label.as_deref());
         unsafe {
             let _ = SetWindowTextW(self.overlay, &HSTRING::from(overlay_title(next.lang)));
-            if next.show_tray {
+        }
+        self.update_tray();
+        Ok(())
+    }
+
+    fn update_tray(&mut self) {
+        unsafe {
+            if self.settings.show_tray {
                 self.tray_active = (self.tray_active
                     && Shell_NotifyIconW(NIM_MODIFY, &self.tray).as_bool())
                     || Shell_NotifyIconW(NIM_ADD, &self.tray).as_bool();
@@ -389,7 +426,6 @@ impl App {
                 self.tray_active = false;
             }
         }
-        Ok(())
     }
 
     fn show(&mut self) {
@@ -505,10 +541,7 @@ impl App {
             if self.settings.after_capture != AfterCapture::Editor {
                 self.show();
             }
-            self.editor.notify(self.settings.lang.t(
-                "Copy failed. Press Ctrl+C to retry.",
-                "복사 실패 · Ctrl+C로 다시 시도하세요",
-            ));
+            self.editor.notify(Notice::CopyFailed);
         } else if self.settings.after_capture == AfterCapture::Preview {
             self.editor.prepare_capture_preview();
             self.preview =
@@ -632,16 +665,12 @@ impl App {
             let region = c.region;
             let hover = c.hover;
             let redraw = |c: &Capture, toolbar_changed| {
-                if let Some(area) = ui::overlay_damage(c, region, toolbar_changed) {
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), Some(&area), false);
-                    }
-                }
+                ui::overlay_damage(c, region, toolbar_changed, |area| unsafe {
+                    let _ = InvalidateRect(Some(hwnd), Some(&area), false);
+                });
             };
             match msg {
-                WM_PAINT => ui::paint(hwnd, |dc, clip| {
-                    ui::overlay(dc, c, self.settings.lang, self.editor.palette, clip)
-                }),
+                WM_PAINT => ui::paint_overlay(hwnd, c, self.settings.lang, self.editor.palette),
                 WM_SETCURSOR => ui::cursor(c.pointer_icon()),
                 WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                     if c.down(p, shift()) {
@@ -693,16 +722,8 @@ impl App {
         }
         let e = &mut self.editor;
         let action = match msg {
-            WM_SETTINGCHANGE | WM_THEMECHANGED
-                if self.settings.theme == settings::Theme::System =>
-            {
-                e.set_theme(self.settings.theme);
-                if let Some(preview) = &self.preview {
-                    refresh(preview.hwnd);
-                }
-                if self.capture.is_some() {
-                    refresh(self.overlay);
-                }
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                THEME_CHANGED.set(true);
                 return Ok(false);
             }
             WM_PAINT => {
@@ -837,7 +858,7 @@ impl App {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), CLEAR_NOTICE);
                 }
-                e.notice = "";
+                e.notice = None;
                 refresh(hwnd);
                 None
             }
@@ -849,11 +870,8 @@ impl App {
                 }
                 None
             }
-            _ if self.settings.show_tray && msg == self.taskbar_created && msg != 0 => {
-                self.tray_active = unsafe { Shell_NotifyIconW(NIM_ADD, &self.tray).as_bool() };
-                if !self.tray_active && self.capture.is_none() {
-                    self.show();
-                }
+            _ if msg != 0 && msg == *TASKBAR_CREATED => {
+                TRAY_LOST.set(true);
                 None
             }
             _ => return Ok(false),
@@ -862,7 +880,7 @@ impl App {
             match action {
                 Action::Capture => self.start_capture()?,
                 Action::Settings | Action::Help => self.open_dialog(action)?,
-                Action::Save | Action::RemoveHistory(0) => {
+                Action::Copy | Action::Save | Action::RemoveHistory(0) => {
                     self.preview = None;
                     self.editor.act(action)?;
                 }

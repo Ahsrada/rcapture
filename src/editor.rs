@@ -26,6 +26,13 @@ pub const TOOLS: [(Tool, u8, &str, &str); 6] = [
     (Tool::Text, b'T', "Text", "텍스트"),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    Copied,
+    Saved,
+    CopyFailed,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Capture,
@@ -97,7 +104,7 @@ pub struct Editor {
     swatch_before: Option<(u32, Option<usize>)>,
     pub width: u8,
     pub hover: Option<Action>,
-    pub notice: &'static str,
+    pub notice: Option<Notice>,
     renderer: Renderer,
     icon_scale: f32,
     icons: Vec<((Tool, u32, u32), Bitmap)>,
@@ -146,7 +153,7 @@ impl Editor {
             swatch_before: None,
             width: ui::WIDTHS[0],
             hover: None,
-            notice: "",
+            notice: None,
             renderer: Renderer::new()?,
             icon_scale: 0.0,
             icons: Vec::new(),
@@ -213,7 +220,7 @@ impl Editor {
         self.wheel_delta = 0;
         self.output = Bitmap::default();
         self.dirty = !self.doc.marks.is_empty();
-        self.notice = "";
+        self.notice = None;
         self.hover = None;
         refresh(self.hwnd);
     }
@@ -232,6 +239,10 @@ impl Editor {
 
     pub fn dragging(&self) -> bool {
         self.drag.is_some() || self.pan.is_some()
+    }
+
+    pub fn latest_capture_changed(&self) -> bool {
+        self.active == 0 && self.dirty
     }
 
     pub fn layout(&self) -> Layout {
@@ -427,12 +438,12 @@ impl Editor {
             self.output = Bitmap::default();
         }
         self.dirty = true;
-        self.notice = "";
+        self.notice = None;
         refresh(self.hwnd);
     }
 
-    pub fn notify(&mut self, message: &'static str) {
-        self.notice = message;
+    pub fn notify(&mut self, notice: Notice) {
+        self.notice = Some(notice);
         unsafe {
             SetTimer(Some(self.hwnd), CLEAR_NOTICE, 1800, None);
         }
@@ -448,7 +459,7 @@ impl Editor {
         self.render()?;
         if self.image().save_as(self.hwnd, self.lang)? {
             self.doc.saved();
-            self.notify(self.lang.t("Saved as PNG", "PNG로 저장했습니다"));
+            self.notify(Notice::Saved);
             return Ok(true);
         }
         Ok(false)
@@ -481,7 +492,7 @@ impl Editor {
         if self.base.width == 0 || self.dragging() {
             return Ok(());
         }
-        match action {
+        let changed = match action {
             Action::Capture | Action::Settings | Action::Help | Action::CustomColor => {
                 unreachable!()
             }
@@ -527,7 +538,7 @@ impl Editor {
             Action::Copy => {
                 self.render()?;
                 self.image().copy(self.hwnd)?;
-                self.notify(self.lang.t("Copied", "복사됨"));
+                self.notify(Notice::Copied);
                 return Ok(());
             }
             Action::Save => {
@@ -535,8 +546,8 @@ impl Editor {
                 return Ok(());
             }
             Action::FinishText(commit) => return self.finish_text(commit),
-            Action::Undo => self.tool = self.doc.undo().unwrap_or(self.tool),
-            Action::Redo => self.tool = self.doc.redo().unwrap_or(self.tool),
+            Action::Undo => self.doc.undo(&mut self.tool),
+            Action::Redo => self.doc.redo(&mut self.tool),
             Action::Delete => self.doc.delete(),
             Action::Tool(tool) => {
                 self.tool = tool;
@@ -574,9 +585,12 @@ impl Editor {
                 }
                 self.doc.record();
                 self.doc.marks[i] = mark;
+                true
             }
+        };
+        if changed {
+            self.changed();
         }
-        self.changed();
         Ok(())
     }
 
@@ -896,15 +910,18 @@ impl Editor {
         }
         let Some(i) = self.doc.selected else { return };
         let m = &mut self.doc.marks[i];
+        let before = (m.a, m.b);
         match d.mode {
             Motion::Draw | Motion::End => m.b = end,
             Motion::Start => m.a = end,
             Motion::Move => {
-                m.clone_from(&d.original);
+                (m.a, m.b) = (d.original.a, d.original.b);
                 m.shift(dx, dy);
             }
         }
-        self.changed();
+        if (m.a, m.b) != before {
+            self.changed();
+        }
     }
 
     pub fn up(&mut self, p: POINT) {
@@ -923,6 +940,11 @@ impl Editor {
                 }
                 if before != self.doc.marks {
                     self.doc.record_before(before, created_with);
+                    if !self.dirty {
+                        // The last drag frame is ready. Only its thumbnail was deferred.
+                        self.preview = self.image().thumbnail();
+                        refresh(self.hwnd);
+                    }
                 }
             }
             unsafe {
@@ -1127,6 +1149,53 @@ fn custom_color_click_is_immediate_and_double_click_is_one_edit() -> Result<()> 
         assert_eq!(e.doc.marks[0].color, original);
         e.act(Action::Undo)?;
         assert!(e.doc.marks.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn repeated_drag_and_empty_commands_leave_the_rendered_image_alone() -> Result<()> {
+    with_editor(|e| {
+        e.load(
+            Bitmap {
+                width: 160,
+                height: 96,
+                pixels: vec![255; 160 * 96 * 4],
+            },
+            Tool::Rect,
+        );
+        e.render()?;
+        e.act(Action::Undo)?;
+        assert!(!e.dirty);
+        let l = e.layout();
+        let at = |x, y| l.screen(Point { x, y });
+        e.down(at(20., 20.), false)?;
+        e.motion(at(170., 75.));
+        e.render()?;
+        e.motion(at(180., 75.));
+        assert!(!e.dirty);
+        e.up(at(180., 75.));
+        assert!(!e.dirty);
+        assert_eq!(e.tool, Tool::Select);
+        assert_eq!(e.doc.selected, Some(0));
+        e.render()?;
+        assert!(e.history_preview(0).pixels == e.image().pixels);
+        assert!(e.image().pixels != e.base.pixels);
+
+        e.act(Action::Color(0x275da1))?;
+        e.render()?;
+        e.act(Action::Undo)?;
+        assert!(e.dirty);
+        e.render()?;
+        e.act(Action::Redo)?;
+        assert!(e.dirty);
+        e.render()?;
+        assert_eq!(e.doc.selected, None);
+        e.notify(Notice::Copied);
+        e.act(Action::Delete)?;
+        e.act(Action::Redo)?;
+        assert!(!e.dirty);
+        assert_eq!(e.notice, Some(Notice::Copied));
         Ok(())
     })
 }
